@@ -1,52 +1,60 @@
-use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+//! SysY 值类型与表达式类型。
+//!
+//! 语言规范以国赛 SysY2022 为准：基本类型为 `int`/`float`，
+//! 另外 `void` 仅可作为函数返回类型出现。数组、函数、指针等复合类型
+//! 由 [`crate::context::Context`] 统一驻留（interning）。
 
 use crate::ast_util::P;
 
-// 与架构相关的常量
+/// 与目标架构相关的常量。当前按 32 位架构处理。
+pub const WORD_SIZE: usize = 4;
 
-pub const WORD_SIZE: usize = 4; // 32位架构，指针和整数的大小为4字节
-
-// 表示表达式或声明的类型，例如整数、数组、函数等
-// 由上下文维护一个单例模式
-// TODO 应该提供一个比较地址的接口以提高性能，但是这不影响正确性
+/// 值类型。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ValueType {
+    /// 空类型，仅用于函数返回值。
     Void,
+    /// 类型检查失败时的占位类型，便于错误恢复。
     ErrType,
 
+    /// 32 位有符号整数。
     Int,
+    /// 32 位单精度浮点数。
     Float,
-    Bool,
 
-    Array(P<ValueType>, usize), // 元素类型和长度
-    Func(P<ValueType>, Vec<P<ValueType>>), // 参数类型列表和返回值类型
-    Pointer(P<ValueType>), // 指针类型，指向某个值类型, 内部类型，在函数传递间使用。
+    /// 数组：元素类型与元素个数。
+    Array(P<ValueType>, usize),
+    /// 函数类型：(返回类型, 参数类型列表)。
+    Func(P<ValueType>, Vec<P<ValueType>>),
+    /// 指针类型。属于内部类型：用于数组形参与数组退化的表示，
+    /// 不应出现在源代码声明的变量类型中。
+    Pointer(P<ValueType>),
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ReferenceType {
-    Value, // RValue
-    Reference, // LValue
-}
-
-pub type ExprType = (P<ValueType>, ReferenceType);
 
 impl ValueType {
     pub fn is_scalar(&self) -> bool {
-        matches!(self, ValueType::Int | ValueType::Float | ValueType::Bool)
+        matches!(self, ValueType::Int | ValueType::Float)
     }
 
+    /// 类型在内存中占用的字节数。`Void`/`ErrType` 按 0 处理。
     pub fn ty_size(&self) -> usize {
         match self {
-            ValueType::Void => 0,
-            ValueType::ErrType => 0,
-            ValueType::Int => 4,
-            ValueType::Float => 4,
-            ValueType::Bool => 1,
+            ValueType::Void | ValueType::ErrType => 0,
+            ValueType::Int | ValueType::Float => WORD_SIZE,
             ValueType::Array(elem_ty, len) => elem_ty.ty_size() * len,
-            ValueType::Func(_, _) => WORD_SIZE, // 函数指针大小
-            ValueType::Pointer(_) => WORD_SIZE, // 指针大小
+            ValueType::Func(_, _) | ValueType::Pointer(_) => WORD_SIZE,
         }
     }
 }
+
+/// 表达式是左值还是右值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReferenceType {
+    /// 右值。
+    Value,
+    /// 左值。
+    Reference,
+}
+
+/// 表达式类型 = 值类型 + 左值/右值属性。
+pub type ExprType = (P<ValueType>, ReferenceType);

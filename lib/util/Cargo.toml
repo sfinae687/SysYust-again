@@ -5,4 +5,3 @@ edition = "2021"
 rust-version = "1.81.0"
 
 [dependencies]
-strum = "0.27.1"

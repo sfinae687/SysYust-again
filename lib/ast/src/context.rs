@@ -1,111 +1,131 @@
+//! 解析/语义上下文：类型驻留、作用域栈、节点 ID 分配、引用链接。
+//!
+//! 本阶段采用"解析时建符号表"的融合方案，因此 `Context` 由 parser 持有，
+//! 提供声明登记、名称解析与节点 ID 分配接口。后续若改为两阶段方案，
+//! 只需把名称解析/类型检查移入独立 pass，对外接口可以保持不变。
+
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use crate::ast_type::{ExprType, ValueType};
-use crate::ast_util::{Ident, P, NodeId, Scope};
-use crate::node::{Decl, Stmt, Expr, TranslateUnit};
+use crate::ast_type::ValueType;
+use crate::ast_util::{Binding, Ident, NodeId, Scope, Span, P};
+use crate::node::{Decl, DeclKind, Function, TranslateUnit};
 
-struct Context {
-    type_table: HashSet<P<ValueType>>, // 存储所有类型的集合，使用Rc来实现单例模式
+/// 内建函数签名：(名字, 返回类型, 参数类型列表)。
+type BuiltinSpec = (&'static str, P<ValueType>, Vec<P<ValueType>>);
 
-    pub global_scope: P<Scope>, // 全局作用域
-    pub top_scope: P<Scope>, // 当前解析的作用域
+/// 编译上下文。
+pub struct Context {
+    /// 所有类型（含复合类型）的驻留表，用 `Rc` 指针复用。
+    type_table: RefCell<HashSet<P<ValueType>>>,
 
-    ref_linked: HashMap<NodeId, P<Decl>>, // 引用链接，记录每个引用表达式对应的声明
+    /// 全局作用域。
+    global_scope: P<Scope>,
+    /// 当前解析的作用域。
+    top_scope: P<Scope>,
 
+    /// 引用链接：记录每个引用表达式对应的声明。
+    ref_linked: HashMap<NodeId, P<Decl>>,
+
+    /// 已解析的顶层声明。
     unit: TranslateUnit,
+
+    /// 下一个可用的节点 ID。
+    next_node_id: NodeId,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Context {
     pub fn new() -> Self {
-        let s = P::new(Scope::new(None));
+        let global = P::new(Scope::new(None));
         let mut ctx = Context {
-            type_table: HashSet::new(),
-            global_scope: s.clone(),
-            top_scope: s.clone(),
+            type_table: RefCell::new(HashSet::new()),
+            global_scope: global.clone(),
+            top_scope: global,
             ref_linked: HashMap::new(),
             unit: Vec::new(),
+            next_node_id: 0,
         };
 
-        // 添加内建类型
-        ctx.type_table.insert(P::new(ValueType::Void));
-        ctx.type_table.insert(P::new(ValueType::Int));
-        ctx.type_table.insert(P::new(ValueType::Float));
-        ctx.type_table.insert(P::new(ValueType::Bool));
-        ctx.type_table.insert(P::new(ValueType::ErrType));
+        // 内建类型。
+        for ty in [
+            ValueType::Void,
+            ValueType::Int,
+            ValueType::Float,
+            ValueType::ErrType,
+        ] {
+            ctx.intern(ty);
+        }
 
-        // TODO 添加内建函数声明
-
-        return ctx
+        ctx.declare_builtins();
+        ctx
     }
 
-    // 类型构造
+    // -- 类型构造与驻留 ------------------------------------------------------
 
-    pub fn void_type(&mut self) -> P<ValueType> {
-        self.type_table.get(&P::new(ValueType::Void)).unwrap().clone()
-    }
-    
-    pub fn int_type(&mut self) -> P<ValueType> {
-        self.type_table.get(&P::new(ValueType::Int)).unwrap().clone()
-    }
-
-    pub fn float_type(&mut self) -> P<ValueType> {
-        self.type_table.get(&P::new(ValueType::Float)).unwrap().clone()
-    }
-
-    pub fn bool_type(&mut self) -> P<ValueType> {
-        self.type_table.get(&P::new(ValueType::Bool)).unwrap().clone()
-    }
-
-    pub fn err_type(&mut self) -> P<ValueType> {
-        self.type_table.get(&P::new(ValueType::ErrType)).unwrap().clone()
-    }
-
-    pub fn array_type(&mut self, elem_ty: P<ValueType>, len: usize) -> P<ValueType> {
-        let array_ty = ValueType::Array(elem_ty, len);
-        let array_ty = P::new(array_ty);
-        if let Some(existing_ty) = self.type_table.get(&array_ty) {
-            existing_ty.clone()
+    fn intern(&self, ty: ValueType) -> P<ValueType> {
+        let ty = P::new(ty);
+        let mut table = self.type_table.borrow_mut();
+        if let Some(existing) = table.get(&ty) {
+            existing.clone()
         } else {
-            self.type_table.insert(array_ty.clone());
-            array_ty
+            table.insert(ty.clone());
+            ty
         }
     }
 
-    pub fn func_type(&mut self, ret_ty: P<ValueType>, param_tys: Vec<P<ValueType>>) -> P<ValueType> {
-        let func_ty = ValueType::Func(ret_ty, param_tys);
-        let func_ty = P::new(func_ty);
-        if let Some(existing_ty) = self.type_table.get(&func_ty) {
-            existing_ty.clone()
-        } else {
-            self.type_table.insert(func_ty.clone());
-            func_ty
-        }
+    pub fn void_type(&self) -> P<ValueType> {
+        self.intern(ValueType::Void)
     }
 
-    pub fn pointer_type(&mut self, base_ty: P<ValueType>) -> P<ValueType> {
-
-        let pointer_ty = ValueType::Pointer(base_ty);
-        let pointer_ty = P::new(pointer_ty);
-        if let Some(existing_ty) = self.type_table.get(&pointer_ty) {
-            existing_ty.clone()
-        } else {
-            self.type_table.insert(pointer_ty.clone());
-            pointer_ty
-        }
+    pub fn int_type(&self) -> P<ValueType> {
+        self.intern(ValueType::Int)
     }
 
-    // 声明管理
+    pub fn float_type(&self) -> P<ValueType> {
+        self.intern(ValueType::Float)
+    }
+
+    pub fn err_type(&self) -> P<ValueType> {
+        self.intern(ValueType::ErrType)
+    }
+
+    pub fn array_type(&self, elem_ty: P<ValueType>, len: usize) -> P<ValueType> {
+        self.intern(ValueType::Array(elem_ty, len))
+    }
+
+    pub fn func_type(&self, ret_ty: P<ValueType>, param_tys: Vec<P<ValueType>>) -> P<ValueType> {
+        self.intern(ValueType::Func(ret_ty, param_tys))
+    }
+
+    pub fn pointer_type(&self, base_ty: P<ValueType>) -> P<ValueType> {
+        self.intern(ValueType::Pointer(base_ty))
+    }
+
+    // -- 节点 ID -------------------------------------------------------------
+
+    /// 分配一个在本次编译中唯一的节点 ID。
+    pub fn new_node_id(&mut self) -> NodeId {
+        let id = self.next_node_id;
+        self.next_node_id += 1;
+        id
+    }
+
+    // -- 作用域管理 ----------------------------------------------------------
 
     pub fn push_scope(&mut self) {
-        let new_scope = P::new(Scope::new(Some(self.top_scope.clone())));
-        self.top_scope = new_scope;
+        self.top_scope = P::new(Scope::new(Some(self.top_scope.clone())));
     }
 
     pub fn pop_scope(&mut self) {
-        if let Some(parent) = self.top_scope.parent() {
-            self.top_scope = parent;
-        } else {
-            panic!("Cannot pop global scope");
+        match self.top_scope.parent() {
+            Some(parent) => self.top_scope = parent,
+            None => panic!("cannot pop the global scope"),
         }
     }
 
@@ -113,4 +133,309 @@ impl Context {
         self.top_scope.clone()
     }
 
+    pub fn global_scope(&self) -> P<Scope> {
+        self.global_scope.clone()
+    }
+
+    pub fn is_global_scope(&self) -> bool {
+        P::ptr_eq(&self.top_scope, &self.global_scope)
+    }
+
+    // -- 声明登记 ------------------------------------------------------------
+
+    /// 在当前作用域（局部）声明变量/常量或函数形参。
+    pub fn declare_local(&mut self, decl: P<Decl>) {
+        self.top_scope.insert_var(decl.ident.clone(), decl);
+    }
+
+    /// 登记顶层声明（全局变量/常量或函数），并加入编译单元。
+    pub fn declare_global(&mut self, decl: P<Decl>) {
+        match &decl.kind {
+            DeclKind::FunctionDecl(_) => self
+                .global_scope
+                .insert_fn(decl.ident.clone(), decl.clone()),
+            DeclKind::VariableDecl(_) => self
+                .global_scope
+                .insert_var(decl.ident.clone(), decl.clone()),
+        }
+        self.unit.push(decl);
+    }
+
+    /// 从当前作用域开始解析名称。
+    pub fn resolve(&self, name: &Ident) -> Option<Binding> {
+        self.top_scope.lookup(name)
+    }
+
+    // -- 引用链接 ------------------------------------------------------------
+
+    /// 记录 `node` 这个引用表达式（`ExprKind::Ref`）指向的声明。
+    pub fn link_ref(&mut self, node: NodeId, decl: P<Decl>) {
+        self.ref_linked.insert(node, decl);
+    }
+
+    /// 查询引用表达式指向的声明。
+    pub fn lookup_ref(&self, node: NodeId) -> Option<P<Decl>> {
+        self.ref_linked.get(&node).cloned()
+    }
+
+    pub fn ref_links(&self) -> &HashMap<NodeId, P<Decl>> {
+        &self.ref_linked
+    }
+
+    // -- 编译单元 ------------------------------------------------------------
+
+    pub fn unit(&self) -> &TranslateUnit {
+        &self.unit
+    }
+
+    pub fn take_unit(&mut self) -> TranslateUnit {
+        std::mem::take(&mut self.unit)
+    }
+
+    // -- 内建函数 ------------------------------------------------------------
+
+    /// 预声明 SysY2022 运行时库函数（见国赛 runtime 文档 / `sylib.h`）。
+    ///
+    /// SysY 没有 `include` 和函数原型语法，这些函数无需声明即可调用，
+    /// 因此直接放进全局作用域。
+    ///
+    /// 注意：
+    /// - 官方 `sylib.h` 中 `starttime()/stoptime()` 是宏，实际调用
+    ///   `_sysy_starttime(__LINE__)`/`_sysy_stoptime(__LINE__)`，后端生成代码时
+    ///   需要把源码行号作为参数传入；
+    /// - `putf` 是带格式字符串的可变参数函数，而 SysY 文法本身没有字符串字面量，
+    ///   因此这里不预声明。
+    fn declare_builtins(&mut self) {
+        let int_ty = self.int_type();
+        let float_ty = self.float_type();
+        let void_ty = self.void_type();
+        let int_ptr_ty = self.pointer_type(int_ty.clone());
+        let float_ptr_ty = self.pointer_type(float_ty.clone());
+
+        let specs: [BuiltinSpec; 12] = [
+            ("getint", int_ty.clone(), Vec::new()),
+            ("getch", int_ty.clone(), Vec::new()),
+            ("getfloat", float_ty.clone(), Vec::new()),
+            ("getarray", int_ty.clone(), vec![int_ptr_ty.clone()]),
+            ("getfarray", int_ty.clone(), vec![float_ptr_ty.clone()]),
+            ("putint", void_ty.clone(), vec![int_ty.clone()]),
+            ("putch", void_ty.clone(), vec![int_ty.clone()]),
+            ("putfloat", void_ty.clone(), vec![float_ty.clone()]),
+            (
+                "putarray",
+                void_ty.clone(),
+                vec![int_ty.clone(), int_ptr_ty.clone()],
+            ),
+            (
+                "putfarray",
+                void_ty.clone(),
+                vec![int_ty.clone(), float_ptr_ty.clone()],
+            ),
+            ("starttime", void_ty.clone(), Vec::new()),
+            ("stoptime", void_ty.clone(), Vec::new()),
+        ];
+
+        for (name, ret_ty, param_tys) in specs {
+            let params: Vec<P<Decl>> = param_tys
+                .iter()
+                .map(|ty| {
+                    let id = self.new_node_id();
+                    P::new(Decl {
+                        id,
+                        ident: String::new(),
+                        span: Span::default(),
+                        kind: DeclKind::VariableDecl(None),
+                        ty: ty.clone(),
+                        is_const: false,
+                    })
+                })
+                .collect();
+
+            let fn_ty = self.func_type(ret_ty.clone(), param_tys);
+            let id = self.new_node_id();
+            let function = P::new(Function {
+                return_type: ret_ty,
+                params,
+                body: None,
+                scope: None,
+            });
+            let decl = P::new(Decl {
+                id,
+                ident: name.to_string(),
+                span: Span::default(),
+                kind: DeclKind::FunctionDecl(function),
+                ty: fn_ty,
+                is_const: false,
+            });
+            self.global_scope.insert_fn(name.to_string(), decl);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast_util::Binding;
+
+    fn var_decl(ctx: &Context, name: &str) -> P<Decl> {
+        P::new(Decl {
+            id: 0,
+            ident: name.to_string(),
+            span: Span::default(),
+            kind: DeclKind::VariableDecl(None),
+            ty: ctx.int_type(),
+            is_const: false,
+        })
+    }
+
+    fn fn_decl(ctx: &Context, name: &str) -> P<Decl> {
+        let int_ty = ctx.int_type();
+        let fn_ty = ctx.func_type(int_ty.clone(), Vec::new());
+        P::new(Decl {
+            id: 0,
+            ident: name.to_string(),
+            span: Span::default(),
+            kind: DeclKind::FunctionDecl(P::new(Function {
+                return_type: int_ty,
+                params: Vec::new(),
+                body: None,
+                scope: None,
+            })),
+            ty: fn_ty,
+            is_const: false,
+        })
+    }
+
+    #[test]
+    fn builtin_functions_are_predeclared() {
+        let ctx = Context::new();
+        for name in [
+            "getint",
+            "getch",
+            "getfloat",
+            "getarray",
+            "getfarray",
+            "putint",
+            "putch",
+            "putfloat",
+            "putarray",
+            "putfarray",
+            "starttime",
+            "stoptime",
+        ] {
+            let binding = ctx
+                .global_scope()
+                .lookup(&name.to_string())
+                .unwrap_or_else(|| panic!("builtin `{name}` should be declared"));
+            assert!(matches!(binding, Binding::Function(_)));
+        }
+
+        let binding = ctx.global_scope().lookup(&"putfarray".to_string()).unwrap();
+        match binding {
+            Binding::Function(decl) => match &decl.kind {
+                DeclKind::FunctionDecl(function) => {
+                    assert_eq!(function.params.len(), 2);
+                    assert!(function.body.is_none());
+                }
+                DeclKind::VariableDecl(_) => panic!("putfarray should be a function"),
+            },
+            Binding::Variable(_) => panic!("putfarray should be a function"),
+        }
+
+        let binding = ctx.global_scope().lookup(&"getfloat".to_string()).unwrap();
+        match binding {
+            Binding::Function(decl) => match &decl.kind {
+                DeclKind::FunctionDecl(function) => {
+                    assert!(matches!(&*function.return_type, ValueType::Float));
+                }
+                DeclKind::VariableDecl(_) => panic!("getfloat should be a function"),
+            },
+            Binding::Variable(_) => panic!("getfloat should be a function"),
+        }
+    }
+
+    #[test]
+    fn types_are_interned() {
+        let ctx = Context::new();
+        assert!(P::ptr_eq(&ctx.int_type(), &ctx.int_type()));
+        assert!(P::ptr_eq(&ctx.float_type(), &ctx.float_type()));
+        assert_eq!(ctx.float_type().ty_size(), 4);
+
+        let first = ctx.array_type(ctx.int_type(), 3);
+        let second = ctx.array_type(ctx.int_type(), 3);
+        assert!(P::ptr_eq(&first, &second));
+        assert_eq!(first.ty_size(), 12);
+    }
+
+    #[test]
+    fn node_ids_are_unique() {
+        let mut ctx = Context::new();
+        let first = ctx.new_node_id();
+        let second = ctx.new_node_id();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn references_can_be_linked_and_queried() {
+        let mut ctx = Context::new();
+        let decl = var_decl(&ctx, "x");
+        ctx.link_ref(7, decl.clone());
+        assert!(P::ptr_eq(&ctx.lookup_ref(7).unwrap(), &decl));
+        assert!(ctx.lookup_ref(8).is_none());
+    }
+
+    #[test]
+    fn global_declarations_are_recorded_in_unit() {
+        let mut ctx = Context::new();
+        let decl = var_decl(&ctx, "g");
+        ctx.declare_global(decl);
+        assert_eq!(ctx.unit().len(), 1);
+        assert!(P::ptr_eq(
+            &ctx.resolve(&"g".to_string()).unwrap().decl(),
+            &ctx.unit()[0]
+        ));
+
+        let unit = ctx.take_unit();
+        assert_eq!(unit.len(), 1);
+        assert!(ctx.unit().is_empty());
+    }
+
+    #[test]
+    fn local_variable_may_shadow_a_global_function() {
+        let mut ctx = Context::new();
+        ctx.declare_global(fn_decl(&ctx, "f"));
+
+        ctx.push_scope();
+        let local = var_decl(&ctx, "f");
+        ctx.declare_local(local.clone());
+
+        let binding = ctx.resolve(&"f".to_string()).unwrap();
+        assert!(binding.is_variable());
+        assert!(P::ptr_eq(&binding.decl(), &local));
+
+        ctx.pop_scope();
+        let binding = ctx.resolve(&"f".to_string()).unwrap();
+        assert!(matches!(binding, Binding::Function(_)));
+    }
+
+    #[test]
+    #[should_panic]
+    fn top_level_variable_and_function_cannot_share_name() {
+        let mut ctx = Context::new();
+        let var = var_decl(&ctx, "x");
+        ctx.declare_global(var);
+        let function = fn_decl(&ctx, "x");
+        ctx.declare_global(function);
+    }
+
+    #[test]
+    #[should_panic]
+    fn duplicate_local_variable_is_rejected() {
+        let mut ctx = Context::new();
+        ctx.push_scope();
+        let first = var_decl(&ctx, "a");
+        ctx.declare_local(first);
+        let second = var_decl(&ctx, "a");
+        ctx.declare_local(second);
+    }
 }
