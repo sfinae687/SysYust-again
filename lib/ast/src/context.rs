@@ -8,11 +8,18 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast_type::ValueType;
-use crate::ast_util::{Binding, Ident, NodeId, Scope, Span, P};
+use crate::ast_util::{Binding, Ident, Loc, NodeId, Scope, Span, P};
 use crate::node::{Decl, DeclKind, Function, TranslateUnit};
 
 /// 内建函数签名：(名字, 返回类型, 参数类型列表)。
 type BuiltinSpec = (&'static str, P<ValueType>, Vec<P<ValueType>>);
+
+/// 当前正在解析的函数。
+struct CurrentFunction {
+    name: Ident,
+    ty: P<ValueType>,
+    return_type: P<ValueType>,
+}
 
 /// 编译上下文。
 pub struct Context {
@@ -23,6 +30,11 @@ pub struct Context {
     global_scope: P<Scope>,
     /// 当前解析的作用域。
     top_scope: P<Scope>,
+    /// 活跃作用域栈（`scopes[0]` 为全局作用域）。
+    ///
+    /// `Scope` 的父指针是 `Weak`，因此必须由这里保持强引用来避免正在使用的
+    /// 外层作用域被提前回收。
+    scope_stack: Vec<P<Scope>>,
 
     /// 引用链接：记录每个引用表达式对应的声明。
     ref_linked: HashMap<NodeId, P<Decl>>,
@@ -32,6 +44,15 @@ pub struct Context {
 
     /// 下一个可用的节点 ID。
     next_node_id: NodeId,
+
+    /// 源码每行起始字节偏移，用于把 peg 的 byte position 转成 `Loc`。
+    source_line_starts: Vec<usize>,
+
+    /// 当前正在解析的函数（用于递归引用与返回值检查）。
+    current_function: Option<CurrentFunction>,
+
+    /// 指向当前函数自身的待链接引用节点。
+    pending_self_refs: Vec<NodeId>,
 }
 
 impl Default for Context {
@@ -46,10 +67,14 @@ impl Context {
         let mut ctx = Context {
             type_table: RefCell::new(HashSet::new()),
             global_scope: global.clone(),
-            top_scope: global,
+            top_scope: global.clone(),
+            scope_stack: vec![global],
             ref_linked: HashMap::new(),
             unit: Vec::new(),
             next_node_id: 0,
+            source_line_starts: Vec::new(),
+            current_function: None,
+            pending_self_refs: Vec::new(),
         };
 
         // 内建类型。
@@ -116,17 +141,60 @@ impl Context {
         id
     }
 
+    // -- 源码位置 ------------------------------------------------------------
+
+    /// 记录源文件内容，用于把字节偏移转换为行列号。
+    pub fn set_source(&mut self, source: &str) {
+        self.source_line_starts.clear();
+        self.source_line_starts.push(0);
+        self.source_line_starts.extend(
+            source
+                .bytes()
+                .enumerate()
+                .filter(|(_, byte)| *byte == b'\n')
+                .map(|(offset, _)| offset + 1),
+        );
+    }
+
+    /// 字节偏移 -> 行列号。
+    pub fn loc(&self, offset: usize) -> Loc {
+        let line_index = match self.source_line_starts.binary_search(&offset) {
+            Ok(index) => index,
+            Err(insert_at) => insert_at.saturating_sub(1),
+        };
+        let line_start = self
+            .source_line_starts
+            .get(line_index)
+            .copied()
+            .unwrap_or(0);
+        Loc::new(
+            line_index + 1,
+            offset.saturating_sub(line_start) + 1,
+            offset,
+        )
+    }
+
+    /// 由起止字节偏移构造区间。
+    pub fn span(&self, start: usize, end: usize) -> Span {
+        Span::new(self.loc(start), self.loc(end))
+    }
+
     // -- 作用域管理 ----------------------------------------------------------
 
     pub fn push_scope(&mut self) {
-        self.top_scope = P::new(Scope::new(Some(self.top_scope.clone())));
+        let child = P::new(Scope::new(Some(self.top_scope.clone())));
+        self.scope_stack.push(child.clone());
+        self.top_scope = child;
     }
 
     pub fn pop_scope(&mut self) {
-        match self.top_scope.parent() {
-            Some(parent) => self.top_scope = parent,
-            None => panic!("cannot pop the global scope"),
-        }
+        assert!(self.scope_stack.len() > 1, "cannot pop the global scope");
+        self.scope_stack.pop();
+        self.top_scope = self
+            .scope_stack
+            .last()
+            .expect("scope stack cannot be empty")
+            .clone();
     }
 
     pub fn current_scope(&self) -> P<Scope> {
@@ -161,9 +229,70 @@ impl Context {
         self.unit.push(decl);
     }
 
+    /// 把已在当前作用域登记的顶层声明追加到编译单元。
+    pub fn add_unit_decl(&mut self, decl: P<Decl>) {
+        self.unit.push(decl);
+    }
+
     /// 从当前作用域开始解析名称。
     pub fn resolve(&self, name: &Ident) -> Option<Binding> {
         self.top_scope.lookup(name)
+    }
+
+    // -- 当前函数 ------------------------------------------------------------
+
+    /// 开始解析函数体：登记函数签名，供递归调用与 `return` 类型检查使用。
+    pub fn begin_function(&mut self, name: Ident, ty: P<ValueType>, return_type: P<ValueType>) {
+        assert!(
+            self.current_function.is_none(),
+            "nested function definitions are not supported"
+        );
+        self.pending_self_refs.clear();
+        self.current_function = Some(CurrentFunction {
+            name,
+            ty,
+            return_type,
+        });
+    }
+
+    /// 当前正在解析的函数是否名为 `name`。
+    pub fn is_current_function(&self, name: &Ident) -> bool {
+        self.current_function
+            .as_ref()
+            .is_some_and(|function| &function.name == name)
+    }
+
+    pub fn current_function_type(&self) -> Option<P<ValueType>> {
+        self.current_function
+            .as_ref()
+            .map(|function| function.ty.clone())
+    }
+
+    pub fn current_return_type(&self) -> Option<P<ValueType>> {
+        self.current_function
+            .as_ref()
+            .map(|function| function.return_type.clone())
+    }
+
+    /// 记录一个指向当前函数自身的引用，等函数声明构造完成后再统一链接。
+    pub fn record_self_ref(&mut self, node: NodeId) {
+        assert!(
+            self.current_function.is_some(),
+            "self reference outside a function"
+        );
+        self.pending_self_refs.push(node);
+    }
+
+    /// 函数解析结束：链接所有指向自身的引用。
+    pub fn finish_function(&mut self, decl: P<Decl>) {
+        assert!(
+            self.current_function.is_some(),
+            "finish_function without begin_function"
+        );
+        for node in self.pending_self_refs.drain(..) {
+            self.ref_linked.insert(node, decl.clone());
+        }
+        self.current_function = None;
     }
 
     // -- 引用链接 ------------------------------------------------------------
@@ -247,6 +376,7 @@ impl Context {
                         kind: DeclKind::VariableDecl(None),
                         ty: ty.clone(),
                         is_const: false,
+                        const_value: None,
                     })
                 })
                 .collect();
@@ -266,6 +396,7 @@ impl Context {
                 kind: DeclKind::FunctionDecl(function),
                 ty: fn_ty,
                 is_const: false,
+                const_value: None,
             });
             self.global_scope.insert_fn(name.to_string(), decl);
         }
@@ -285,6 +416,7 @@ mod tests {
             kind: DeclKind::VariableDecl(None),
             ty: ctx.int_type(),
             is_const: false,
+            const_value: None,
         })
     }
 
@@ -303,6 +435,7 @@ mod tests {
             })),
             ty: fn_ty,
             is_const: false,
+            const_value: None,
         })
     }
 
@@ -437,5 +570,30 @@ mod tests {
         ctx.declare_local(first);
         let second = var_decl(&ctx, "a");
         ctx.declare_local(second);
+    }
+
+    #[test]
+    fn source_positions_become_spans() {
+        let mut ctx = Context::new();
+        ctx.set_source("ab\ncd\nef");
+        assert_eq!(ctx.loc(0), Loc::new(1, 1, 0));
+        assert_eq!(ctx.loc(3), Loc::new(2, 1, 3));
+        assert_eq!(ctx.loc(4), Loc::new(2, 2, 4));
+        assert_eq!(ctx.span(3, 5).end, Loc::new(2, 3, 5));
+    }
+
+    #[test]
+    fn self_references_are_linked_after_function_is_built() {
+        let mut ctx = Context::new();
+        let int_ty = ctx.int_type();
+        let fn_ty = ctx.func_type(int_ty.clone(), Vec::new());
+        ctx.begin_function("f".to_string(), fn_ty, int_ty);
+
+        ctx.record_self_ref(42);
+        let decl = fn_decl(&ctx, "f");
+        ctx.finish_function(decl.clone());
+
+        assert!(P::ptr_eq(&ctx.lookup_ref(42).unwrap(), &decl));
+        assert!(ctx.current_function_type().is_none());
     }
 }

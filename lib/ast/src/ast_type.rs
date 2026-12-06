@@ -58,3 +58,13 @@ pub enum ReferenceType {
 
 /// 表达式类型 = 值类型 + 左值/右值属性。
 pub type ExprType = (P<ValueType>, ReferenceType);
+
+/// 编译期常量值。
+///
+/// 数组常量以行优先的平铺形式保存叶子元素（叶子类型只能是 `int`/`float`）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstValue {
+    Int(i32),
+    Float(f32),
+    Array(Vec<ConstValue>),
+}

@@ -4,7 +4,7 @@
 //! `Stmt` 对应 `Stmt`，`Decl` 对应 `ConstDecl`/`VarDecl`/`FuncDef`，
 //! `Expr` 对应 `Exp`/`LVal`/`ConstExp` 等。
 
-use crate::ast_type::{ExprType, ValueType};
+use crate::ast_type::{ConstValue, ExprType, ValueType};
 use crate::ast_util::{Ident, NodeId, Scope, Span, P};
 
 /// 编译单元：顶层声明与函数定义的列表（保持源码顺序）。
@@ -155,6 +155,8 @@ pub struct Decl {
     pub ty: P<ValueType>,
     /// 是否为 `const` 声明。SysY 的常量必须在编译期求值。
     pub is_const: bool,
+    /// 常量声明在编译期求值后的结果；非 `const` 声明为 `None`。
+    pub const_value: Option<ConstValue>,
 }
 
 #[derive(Debug, Clone)]
