@@ -1,12 +1,13 @@
 //! 语法分析阶段构造 AST 的辅助函数：类型推导、隐式转换、常量求值、初始化器展开。
 //!
 //! parser 的语法动作只负责组织规则，具体的 AST 节点构造与检查集中在这里。
-//! 当前采用"解析时建符号表/类型"的融合方案：解析到声明或表达式时立即完成
-//! 名称解析、类型推导与（对常量）编译期求值。
+//! 语义错误通过 [`Context::report`] 收集，不再 panic；`parse` 会把这些诊断和
+//! 语法错误一起返回给调用方。
 
-use sysyust_ast::ast_type::{ConstValue, ReferenceType, ValueType};
-use sysyust_ast::ast_util::{Ident, Scope, Span, P};
-use sysyust_ast::context::Context;
+use crate::context::Context;
+use crate::scope::Binding;
+use sysyust_ast::ast_type::{ConstValue, ReferenceType, TypeId, ValueType};
+use sysyust_ast::ast_util::{Ident, Span, P};
 use sysyust_ast::node::{
     BinaryOpKind, Block, CastKind, Decl, DeclKind, Expr, ExprKind, Function, Stmt, StmtKind,
     UnaryOpKind,
@@ -21,8 +22,39 @@ pub enum InitNode {
     List(Vec<InitNode>, Span),
 }
 
-fn fail(span: Span, message: &str) -> ! {
-    panic!("{message} at {}:{}", span.start.line, span.start.column)
+fn report(ctx: &mut Context, span: Span, message: impl Into<String>) {
+    ctx.report(span, message);
+}
+
+/// 构造一个 `ErrType` 的占位表达式，用于错误恢复。
+fn error_expr(ctx: &mut Context, span: Span, message: impl Into<String>) -> P<Expr> {
+    report(ctx, span, message);
+    error_expr_silent(ctx, span)
+}
+
+fn error_expr_silent(ctx: &mut Context, span: Span) -> P<Expr> {
+    let ty = ctx.err_type();
+    let id = ctx.new_node_id();
+    P::new(Expr {
+        id,
+        span,
+        kind: ExprKind::IntLiteral(0),
+        ty: (ty, ReferenceType::Value),
+    })
+}
+
+fn error_stmt(ctx: &mut Context, span: Span, message: impl Into<String>) -> P<Stmt> {
+    report(ctx, span, message);
+    let id = ctx.new_node_id();
+    P::new(Stmt {
+        id,
+        span,
+        kind: StmtKind::NullStmt,
+    })
+}
+
+fn is_err_type(ctx: &Context, ty: TypeId) -> bool {
+    matches!(ctx.type_value(ty), ValueType::ErrType)
 }
 
 // -- 表达式构造 --------------------------------------------------------------
@@ -49,13 +81,7 @@ pub fn float_literal(ctx: &mut Context, span: Span, value: f32) -> P<Expr> {
     })
 }
 
-fn cast(
-    ctx: &mut Context,
-    span: Span,
-    kind: CastKind,
-    expr: P<Expr>,
-    target: P<ValueType>,
-) -> P<Expr> {
+fn cast(ctx: &mut Context, span: Span, kind: CastKind, expr: P<Expr>, target: TypeId) -> P<Expr> {
     let id = ctx.new_node_id();
     P::new(Expr {
         id,
@@ -69,64 +95,83 @@ fn cast(
 }
 
 /// 对表达式做隐式类型转换。数组退化由 [`coerce_argument`] 处理。
-pub fn coerce(ctx: &mut Context, expr: P<Expr>, target: P<ValueType>) -> P<Expr> {
-    let source = expr.ty.0.clone();
-    if *source == *target {
+pub fn coerce(ctx: &mut Context, expr: P<Expr>, target: TypeId) -> P<Expr> {
+    let source = expr.ty.0;
+    if source == target {
         return expr;
     }
     let span = expr.span;
-    let target_clone = target.clone();
-    match (&*source, &*target_clone) {
+    let source_value = ctx.type_value(source);
+    let target_value = ctx.type_value(target);
+    match (&source_value, &target_value) {
         (ValueType::Int, ValueType::Float) => cast(ctx, span, CastKind::IntToFloat, expr, target),
         (ValueType::Float, ValueType::Int) => cast(ctx, span, CastKind::FloatToInt, expr, target),
-        (source, target) => fail(
+        (ValueType::ErrType, _) | (_, ValueType::ErrType) => expr,
+        (source, target) => error_expr(
+            ctx,
             span,
-            &format!("cannot implicitly convert `{source:?}` to `{target:?}`"),
+            format!("cannot implicitly convert `{source:?}` to `{target:?}`"),
         ),
     }
 }
 
-fn ensure_scalar(expr: &P<Expr>) -> P<ValueType> {
-    match &*expr.ty.0 {
-        ValueType::Int | ValueType::Float => expr.ty.0.clone(),
-        other => fail(
+fn ensure_scalar(ctx: &mut Context, expr: &P<Expr>) -> TypeId {
+    let ty = expr.ty.0;
+    if ctx.is_scalar_type(ty) || is_err_type(ctx, ty) {
+        ty
+    } else {
+        report(
+            ctx,
             expr.span,
-            &format!("expected a scalar expression, found `{other:?}`"),
-        ),
+            format!(
+                "expected a scalar expression, found `{:?}`",
+                ctx.type_value(ty)
+            ),
+        );
+        ctx.err_type()
     }
 }
 
-fn require_int(expr: P<Expr>) -> P<Expr> {
-    match &*expr.ty.0 {
-        ValueType::Int => expr,
-        other => fail(
+fn require_int(ctx: &mut Context, expr: P<Expr>) -> P<Expr> {
+    let ty = expr.ty.0;
+    if matches!(ctx.type_value(ty), ValueType::Int | ValueType::ErrType) {
+        expr
+    } else {
+        error_expr(
+            ctx,
             expr.span,
-            &format!("expected an `int` expression, found `{other:?}`"),
-        ),
+            format!(
+                "expected an `int` expression, found `{:?}`",
+                ctx.type_value(ty)
+            ),
+        )
     }
 }
 
-fn unify_numeric(
-    ctx: &mut Context,
-    lhs: P<Expr>,
-    rhs: P<Expr>,
-) -> (P<Expr>, P<Expr>, P<ValueType>) {
-    ensure_scalar(&lhs);
-    ensure_scalar(&rhs);
-    let lhs_ty = lhs.ty.0.clone();
-    let rhs_ty = rhs.ty.0.clone();
-    match (&*lhs_ty, &*rhs_ty) {
-        (ValueType::Int, ValueType::Int) => (lhs, rhs, lhs_ty),
-        (ValueType::Float, ValueType::Float) => (lhs, rhs, lhs_ty),
+fn unify_numeric(ctx: &mut Context, lhs: P<Expr>, rhs: P<Expr>) -> (P<Expr>, P<Expr>, TypeId) {
+    let lhs_ty = ensure_scalar(ctx, &lhs);
+    let rhs_ty = ensure_scalar(ctx, &rhs);
+    if lhs_ty == rhs_ty {
+        return (lhs, rhs, lhs_ty);
+    }
+    if is_err_type(ctx, lhs_ty) || is_err_type(ctx, rhs_ty) {
+        return (lhs, rhs, ctx.err_type());
+    }
+    let lhs_value = ctx.type_value(lhs_ty);
+    let rhs_value = ctx.type_value(rhs_ty);
+    match (&lhs_value, &rhs_value) {
         (ValueType::Int, ValueType::Float) => {
-            let lhs = coerce(ctx, lhs, rhs_ty.clone());
+            let lhs = coerce(ctx, lhs, rhs_ty);
             (lhs, rhs, rhs_ty)
         }
         (ValueType::Float, ValueType::Int) => {
-            let rhs = coerce(ctx, rhs, lhs_ty.clone());
+            let rhs = coerce(ctx, rhs, lhs_ty);
             (lhs, rhs, lhs_ty)
         }
-        _ => unreachable!("ensure_scalar checked both operands"),
+        _ => {
+            report(ctx, lhs.span, "unexpected non-scalar operand");
+            (lhs, rhs, ctx.err_type())
+        }
     }
 }
 
@@ -134,13 +179,17 @@ pub fn binary(ctx: &mut Context, op: BinaryOpKind, lhs: P<Expr>, rhs: P<Expr>) -
     let span = ctx.span(lhs.span.start.offset, rhs.span.end.offset);
     let (lhs, rhs, ty) = match op {
         BinaryOpKind::Add | BinaryOpKind::Sub | BinaryOpKind::Mul | BinaryOpKind::Div => {
-            let (lhs, rhs, ty) = unify_numeric(ctx, lhs, rhs);
-            (lhs, rhs, ty)
+            unify_numeric(ctx, lhs, rhs)
         }
         BinaryOpKind::Mod => {
-            let lhs = require_int(lhs);
-            let rhs = require_int(rhs);
-            (lhs, rhs, ctx.int_type())
+            let lhs = require_int(ctx, lhs);
+            let rhs = require_int(ctx, rhs);
+            let ty = if is_err_type(ctx, lhs.ty.0) || is_err_type(ctx, rhs.ty.0) {
+                ctx.err_type()
+            } else {
+                ctx.int_type()
+            };
+            (lhs, rhs, ty)
         }
         BinaryOpKind::Eq
         | BinaryOpKind::Neq
@@ -148,13 +197,23 @@ pub fn binary(ctx: &mut Context, op: BinaryOpKind, lhs: P<Expr>, rhs: P<Expr>) -
         | BinaryOpKind::Gt
         | BinaryOpKind::Leq
         | BinaryOpKind::Geq => {
-            let (lhs, rhs, _) = unify_numeric(ctx, lhs, rhs);
-            (lhs, rhs, ctx.int_type())
+            let (lhs, rhs, unified) = unify_numeric(ctx, lhs, rhs);
+            let ty = if is_err_type(ctx, unified) {
+                ctx.err_type()
+            } else {
+                ctx.int_type()
+            };
+            (lhs, rhs, ty)
         }
         BinaryOpKind::And | BinaryOpKind::Or => {
-            ensure_scalar(&lhs);
-            ensure_scalar(&rhs);
-            (lhs, rhs, ctx.int_type())
+            let lhs_ty = ensure_scalar(ctx, &lhs);
+            let rhs_ty = ensure_scalar(ctx, &rhs);
+            let ty = if is_err_type(ctx, lhs_ty) || is_err_type(ctx, rhs_ty) {
+                ctx.err_type()
+            } else {
+                ctx.int_type()
+            };
+            (lhs, rhs, ty)
         }
     };
 
@@ -168,36 +227,43 @@ pub fn binary(ctx: &mut Context, op: BinaryOpKind, lhs: P<Expr>, rhs: P<Expr>) -
 }
 
 pub fn unary(ctx: &mut Context, op: UnaryOpKind, operand: P<Expr>, span: Span) -> P<Expr> {
+    let operand_ty = ensure_scalar(ctx, &operand);
     let ty = match op {
-        UnaryOpKind::Plus | UnaryOpKind::Neg => {
-            ensure_scalar(&operand);
-            operand.ty.0.clone()
-        }
+        UnaryOpKind::Plus | UnaryOpKind::Neg => operand_ty,
         UnaryOpKind::Not => {
-            ensure_scalar(&operand);
-            ctx.int_type()
+            if is_err_type(ctx, operand_ty) {
+                ctx.err_type()
+            } else {
+                ctx.int_type()
+            }
         }
     };
-    let ty = (ty, ReferenceType::Value);
     let id = ctx.new_node_id();
     P::new(Expr {
         id,
         span,
         kind: ExprKind::UnaryOp { op, operand },
-        ty,
+        ty: (ty, ReferenceType::Value),
     })
 }
 
 /// 构造数组下标表达式。SysY 的数组/指针下标结果是左值。
 pub fn index(ctx: &mut Context, span: Span, array: P<Expr>, index: P<Expr>) -> P<Expr> {
-    let index = require_int(index);
-    let element_ty = match &*array.ty.0 {
-        ValueType::Array(element, _) => element.clone(),
-        ValueType::Pointer(element) => element.clone(),
-        other => fail(
-            array.span,
-            &format!("cannot index a value of type `{other:?}`"),
-        ),
+    let index = require_int(ctx, index);
+    let array_ty = array.ty.0;
+    if is_err_type(ctx, array_ty) || is_err_type(ctx, index.ty.0) {
+        return error_expr_silent(ctx, span);
+    }
+    let element_ty = match ctx.type_value(array_ty) {
+        ValueType::Array(element, _) => element,
+        ValueType::Pointer(element) => element,
+        other => {
+            return error_expr(
+                ctx,
+                array.span,
+                format!("cannot index a value of type `{other:?}`"),
+            );
+        }
     };
     let id = ctx.new_node_id();
     P::new(Expr {
@@ -211,15 +277,18 @@ pub fn index(ctx: &mut Context, span: Span, array: P<Expr>, index: P<Expr>) -> P
 /// 解析左值表达式（标识符 + 下标链），并登记引用链接。
 pub fn lval(ctx: &mut Context, name: (Ident, Span), indices: Vec<P<Expr>>) -> P<Expr> {
     let (ident, span) = name;
-    let binding = ctx
-        .resolve(&ident)
-        .unwrap_or_else(|| fail(span, &format!("undefined identifier `{ident}`")));
+    let Some(binding) = ctx.resolve(&ident) else {
+        return error_expr(ctx, span, format!("undefined identifier `{ident}`"));
+    };
     let decl = match binding {
-        sysyust_ast::ast_util::Binding::Variable(decl) => decl,
-        sysyust_ast::ast_util::Binding::Function(_) => fail(
-            span,
-            &format!("`{ident}` is a function and cannot be used as a value"),
-        ),
+        Binding::Variable(decl) => decl,
+        Binding::Function(_) => {
+            return error_expr(
+                ctx,
+                span,
+                format!("`{ident}` is a function and cannot be used as a value"),
+            );
+        }
     };
 
     let id = ctx.new_node_id();
@@ -227,7 +296,7 @@ pub fn lval(ctx: &mut Context, name: (Ident, Span), indices: Vec<P<Expr>>) -> P<
         id,
         span,
         kind: ExprKind::Ref(ident),
-        ty: (decl.ty.clone(), ReferenceType::Reference),
+        ty: (decl.ty, ReferenceType::Reference),
     });
     ctx.link_ref(id, decl);
 
@@ -240,16 +309,16 @@ pub fn lval(ctx: &mut Context, name: (Ident, Span), indices: Vec<P<Expr>>) -> P<
 }
 
 /// 函数调用实参的隐式转换：标量做 int/float 转换，数组退化为指针。
-fn coerce_argument(ctx: &mut Context, argument: P<Expr>, parameter: P<ValueType>) -> P<Expr> {
-    let parameter_base = match &*parameter {
-        ValueType::Pointer(base) => Some(base.clone()),
-        _ => None,
-    };
-    if let Some(base) = parameter_base {
-        if let ValueType::Array(element, _) = &*argument.ty.0 {
-            let element_matches = **element == *base;
-            let leaf_matches = *leaf_of_value(&argument.ty.0) == *base;
-            if element_matches || leaf_matches {
+fn coerce_argument(ctx: &mut Context, argument: P<Expr>, parameter: TypeId) -> P<Expr> {
+    if is_err_type(ctx, parameter) || is_err_type(ctx, argument.ty.0) {
+        return argument;
+    }
+    let parameter_value = ctx.type_value(parameter);
+    if let ValueType::Pointer(base) = parameter_value {
+        let argument_value = ctx.type_value(argument.ty.0);
+        if let ValueType::Array(element, _) = argument_value {
+            let leaf = ctx.leaf_type_of(argument.ty.0);
+            if element == base || leaf == base {
                 return cast(
                     ctx,
                     argument.span,
@@ -259,14 +328,16 @@ fn coerce_argument(ctx: &mut Context, argument: P<Expr>, parameter: P<ValueType>
                 );
             }
         }
-        if *argument.ty.0 == *parameter {
+        if argument.ty.0 == parameter {
             return argument;
         }
-        fail(
+        return error_expr(
+            ctx,
             argument.span,
-            &format!(
+            format!(
                 "array argument of type `{:?}` does not match parameter type `{:?}`",
-                argument.ty.0, parameter
+                ctx.type_value(argument.ty.0),
+                ctx.type_value(parameter)
             ),
         );
     }
@@ -278,28 +349,33 @@ pub fn call(ctx: &mut Context, name: (Ident, Span), args: Vec<P<Expr>>, span: Sp
     let (ident, name_span) = name;
 
     let (function_ty, linked_decl) = match ctx.resolve(&ident) {
-        Some(sysyust_ast::ast_util::Binding::Function(decl)) => (decl.ty.clone(), Some(decl)),
-        Some(sysyust_ast::ast_util::Binding::Variable(_)) => fail(
-            name_span,
-            &format!("`{ident}` is a variable and cannot be called"),
-        ),
+        Some(Binding::Function(decl)) => (decl.ty, Some(decl)),
+        Some(Binding::Variable(_)) => {
+            return error_expr(
+                ctx,
+                name_span,
+                format!("`{ident}` is a variable and cannot be called"),
+            );
+        }
         None if ctx.is_current_function(&ident) => (
             ctx.current_function_type()
                 .expect("current function type must be known"),
             None,
         ),
-        None => fail(name_span, &format!("undefined function `{ident}`")),
+        None => {
+            return error_expr(ctx, name_span, format!("undefined function `{ident}`"));
+        }
     };
 
-    let (return_ty, param_tys) = match &*function_ty {
-        ValueType::Func(return_ty, param_tys) => (return_ty.clone(), param_tys.clone()),
-        _ => fail(name_span, &format!("`{ident}` is not a function")),
+    let Some((return_ty, param_tys)) = ctx.function_signature_of(function_ty) else {
+        return error_expr(ctx, name_span, format!("`{ident}` is not a function"));
     };
 
     if args.len() != param_tys.len() {
-        fail(
+        return error_expr(
+            ctx,
             span,
-            &format!(
+            format!(
                 "function `{ident}` expects {} argument(s), found {}",
                 param_tys.len(),
                 args.len()
@@ -337,15 +413,22 @@ pub fn call(ctx: &mut Context, name: (Ident, Span), args: Vec<P<Expr>>, span: Sp
 
 // -- 声明构造 ----------------------------------------------------------------
 
-fn declared_type(ctx: &mut Context, base: P<ValueType>, dims: &[P<Expr>]) -> P<ValueType> {
+fn declared_type(ctx: &mut Context, base: TypeId, dims: &[P<Expr>]) -> TypeId {
     let mut ty = base;
     for dimension in dims.iter().rev() {
-        let length =
-            eval_const_int(ctx, dimension).unwrap_or_else(|error| fail(dimension.span, &error));
+        let length = match ctx.eval_const_int(dimension) {
+            Ok(length) => length,
+            Err(error) => {
+                report(ctx, dimension.span, error);
+                0
+            }
+        };
         if length < 0 {
-            fail(dimension.span, "array length must be non-negative");
+            report(ctx, dimension.span, "array length must be non-negative");
+            ty = ctx.array_type(ty, 0);
+        } else {
+            ty = ctx.array_type(ty, length as usize);
         }
-        ty = ctx.array_type(ty, length as usize);
     }
     ty
 }
@@ -354,10 +437,10 @@ fn make_decl(
     ctx: &mut Context,
     span: Span,
     ident: Ident,
-    ty: P<ValueType>,
+    ty: TypeId,
     initializer: Option<P<Expr>>,
     is_const: bool,
-    const_value: Option<ConstValue>,
+    initializer_value: Option<ConstValue>,
 ) -> P<Decl> {
     let id = ctx.new_node_id();
     P::new(Decl {
@@ -367,7 +450,7 @@ fn make_decl(
         kind: DeclKind::VariableDecl(initializer),
         ty,
         is_const,
-        const_value,
+        initializer_value,
     })
 }
 
@@ -375,36 +458,42 @@ fn make_decl(
 pub fn variable_decl(
     ctx: &mut Context,
     span: Span,
-    base: P<ValueType>,
+    base: TypeId,
     name: (Ident, Span),
     dims: Vec<P<Expr>>,
     initializer: Option<InitNode>,
     is_const: bool,
 ) -> P<Decl> {
     let ty = declared_type(ctx, base, &dims);
-    let initializer = initializer.map(|node| build_initializer(ctx, node, ty.clone()));
+    let initializer = initializer.map(|node| build_initializer(ctx, node, ty));
 
     if is_const && initializer.is_none() {
-        fail(span, "a `const` declaration must have an initializer");
+        report(ctx, span, "a `const` declaration must have an initializer");
     }
 
-    // 全局变量的初始化表达式必须是常量表达式。
-    if !is_const && ctx.is_global_scope() {
-        if let Some(initializer) = &initializer {
-            let _ = const_value_of_initializer(ctx, initializer, &ty);
+    // `const` 声明和全局变量声明都要求初始化器是编译期常量；顺便保存折叠值。
+    let initializer_value = match &initializer {
+        Some(initializer) if is_const || ctx.is_global_scope() => {
+            match ctx.const_value_of_initializer(initializer, ty) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    report(ctx, initializer.span, error);
+                    None
+                }
+            }
         }
-    }
-
-    let const_value = if is_const {
-        let initializer = initializer
-            .as_ref()
-            .expect("const declaration is checked to have an initializer");
-        Some(const_value_of_initializer(ctx, initializer, &ty))
-    } else {
-        None
+        _ => None,
     };
 
-    let decl = make_decl(ctx, span, name.0, ty, initializer, is_const, const_value);
+    let decl = make_decl(
+        ctx,
+        span,
+        name.0,
+        ty,
+        initializer,
+        is_const,
+        initializer_value,
+    );
     ctx.declare_local(decl.clone());
     decl
 }
@@ -413,7 +502,7 @@ pub fn variable_decl(
 pub fn scalar_parameter(
     ctx: &mut Context,
     span: Span,
-    base: P<ValueType>,
+    base: TypeId,
     name: (Ident, Span),
 ) -> P<Decl> {
     make_decl(ctx, span, name.0, base, None, false, None)
@@ -423,7 +512,7 @@ pub fn scalar_parameter(
 pub fn array_parameter(
     ctx: &mut Context,
     span: Span,
-    base: P<ValueType>,
+    base: TypeId,
     name: (Ident, Span),
     dims: Vec<P<Expr>>,
 ) -> P<Decl> {
@@ -436,11 +525,9 @@ pub fn array_parameter(
 pub struct FunctionParts {
     pub span: Span,
     pub ident: Ident,
-    pub return_type: P<ValueType>,
     pub params: Vec<P<Decl>>,
     pub body: P<Block>,
-    pub scope: P<Scope>,
-    pub ty: P<ValueType>,
+    pub ty: TypeId,
 }
 
 /// 构造函数声明节点。
@@ -448,18 +535,14 @@ pub fn function_decl(ctx: &mut Context, parts: FunctionParts) -> P<Decl> {
     let FunctionParts {
         span,
         ident,
-        return_type,
         params,
         body,
-        scope,
         ty,
     } = parts;
     let id = ctx.new_node_id();
     let function = P::new(Function {
-        return_type,
         params,
         body: Some(body),
-        scope: Some(scope),
     });
     P::new(Decl {
         id,
@@ -468,7 +551,7 @@ pub fn function_decl(ctx: &mut Context, parts: FunctionParts) -> P<Decl> {
         kind: DeclKind::FunctionDecl(function),
         ty,
         is_const: false,
-        const_value: None,
+        initializer_value: None,
     })
 }
 
@@ -479,7 +562,8 @@ fn stmt(ctx: &mut Context, span: Span, kind: StmtKind) -> P<Stmt> {
     P::new(Stmt { id, span, kind })
 }
 
-pub fn block_stmt(ctx: &mut Context, span: Span, block: P<Block>) -> P<Stmt> {
+pub fn block_stmt(ctx: &mut Context, block: P<Block>) -> P<Stmt> {
+    let span = block.span;
     stmt(ctx, span, StmtKind::BlockStmt(block))
 }
 
@@ -497,29 +581,38 @@ pub fn simple_stmt(
     match (value, assignment) {
         (Some(target), Some(value)) => {
             if target.ty.1 != ReferenceType::Reference {
-                fail(target.span, "assignment target is not an lvalue");
+                report(ctx, target.span, "assignment target is not an lvalue");
             }
             if let Some(decl) = root_decl(ctx, &target) {
                 if decl.is_const {
-                    fail(
+                    report(
+                        ctx,
                         target.span,
-                        &format!("cannot assign to constant `{}`", decl.ident),
+                        format!("cannot assign to constant `{}`", decl.ident),
                     );
                 }
             }
-            let target_ty = target.ty.0.clone();
+            let target_ty = target.ty.0;
             let value = coerce(ctx, value, target_ty);
             stmt(ctx, span, StmtKind::Assign { target, value })
         }
         (Some(value), None) => stmt(ctx, span, StmtKind::ExprStmt(value)),
         (None, None) => stmt(ctx, span, StmtKind::NullStmt),
-        (None, Some(_)) => fail(span, "assignment statement without a left-hand side"),
+        (None, Some(value)) => {
+            report(ctx, span, "assignment statement without a left-hand side");
+            let _ = value;
+            stmt(ctx, span, StmtKind::NullStmt)
+        }
     }
 }
 
-fn check_condition(condition: &P<Expr>, span: Span) {
-    if !matches!(&*condition.ty.0, ValueType::Int | ValueType::Float) {
-        fail(span, "condition must be an `int` or `float` expression");
+fn check_condition(ctx: &mut Context, condition: &P<Expr>, span: Span) {
+    if !ctx.is_scalar_type(condition.ty.0) && !is_err_type(ctx, condition.ty.0) {
+        report(
+            ctx,
+            span,
+            "condition must be an `int` or `float` expression",
+        );
     }
 }
 
@@ -530,7 +623,7 @@ pub fn if_stmt(
     then_branch: P<Stmt>,
     else_branch: Option<P<Stmt>>,
 ) -> P<Stmt> {
-    check_condition(&condition, span);
+    check_condition(ctx, &condition, span);
     stmt(
         ctx,
         span,
@@ -543,7 +636,7 @@ pub fn if_stmt(
 }
 
 pub fn while_stmt(ctx: &mut Context, span: Span, condition: P<Expr>, body: P<Stmt>) -> P<Stmt> {
-    check_condition(&condition, span);
+    check_condition(ctx, &condition, span);
     stmt(
         ctx,
         span,
@@ -555,14 +648,20 @@ pub fn while_stmt(ctx: &mut Context, span: Span, condition: P<Expr>, body: P<Stm
 }
 
 pub fn return_stmt(ctx: &mut Context, span: Span, value: Option<P<Expr>>) -> P<Stmt> {
-    let return_ty = ctx
-        .current_return_type()
-        .expect("return statement outside a function");
-    let value = match (value, &*return_ty) {
-        (Some(_), ValueType::Void) => fail(span, "a `void` function cannot return a value"),
+    let Some(return_ty) = ctx.current_return_type() else {
+        return error_stmt(ctx, span, "return statement outside a function");
+    };
+    let value = match (value, ctx.type_value(return_ty)) {
+        (Some(_), ValueType::Void) => {
+            report(ctx, span, "a `void` function cannot return a value");
+            None
+        }
         (Some(value), _) => Some(coerce(ctx, value, return_ty)),
         (None, ValueType::Void) => None,
-        (None, _) => fail(span, "a non-void function must return a value"),
+        (None, _) => {
+            report(ctx, span, "a non-void function must return a value");
+            None
+        }
     };
     stmt(ctx, span, StmtKind::ReturnStmt(value))
 }
@@ -577,76 +676,51 @@ pub fn continue_stmt(ctx: &mut Context, span: Span) -> P<Stmt> {
 
 // -- 初始化器展开 ------------------------------------------------------------
 
-fn leaf_count(ty: &ValueType) -> usize {
-    match ty {
-        ValueType::Array(element, length) => leaf_count(element) * length,
-        _ => 1,
-    }
-}
-
-fn leaf_type(ty: &P<ValueType>) -> P<ValueType> {
-    let mut ty = ty.clone();
-    loop {
-        let next = match &*ty {
-            ValueType::Array(element, _) => Some(element.clone()),
-            _ => None,
-        };
-        match next {
-            Some(element) => ty = element,
-            None => return ty,
-        }
-    }
-}
-
-fn zero_expr(ctx: &mut Context, span: Span, ty: P<ValueType>) -> P<Expr> {
-    match &*ty {
+fn zero_expr(ctx: &mut Context, span: Span, ty: TypeId) -> P<Expr> {
+    match ctx.type_value(ty) {
         ValueType::Int => int_literal(ctx, span, 0),
         ValueType::Float => float_literal(ctx, span, 0.0),
-        other => fail(span, &format!("cannot zero-initialize `{other:?}`")),
+        ValueType::ErrType => error_expr_silent(ctx, span),
+        other => error_expr(ctx, span, format!("cannot zero-initialize `{other:?}`")),
     }
 }
 
-fn build_scalar_initializer(ctx: &mut Context, node: InitNode, ty: P<ValueType>) -> P<Expr> {
+fn build_scalar_initializer(ctx: &mut Context, node: InitNode, ty: TypeId) -> P<Expr> {
     match node {
         InitNode::Expr(expr) => coerce(ctx, expr, ty),
         InitNode::List(mut items, span) => {
             if items.len() == 1 {
                 build_scalar_initializer(ctx, items.remove(0), ty)
             } else {
-                fail(span, "invalid brace initializer for a scalar")
+                report(ctx, span, "invalid brace initializer for a scalar");
+                if items.is_empty() {
+                    error_expr_silent(ctx, span)
+                } else {
+                    build_scalar_initializer(ctx, items.remove(0), ty)
+                }
             }
         }
-    }
-}
-
-fn leaf_of_value(ty: &ValueType) -> &ValueType {
-    match ty {
-        ValueType::Array(element, _) => leaf_of_value(element),
-        _ => ty,
     }
 }
 
 fn fill_element(
     ctx: &mut Context,
-    ty: &P<ValueType>,
+    ty: TypeId,
     items: &[InitNode],
     flat: &mut [Option<P<Expr>>],
     offset: usize,
 ) {
-    match &**ty {
-        ValueType::Array(_, _) => {
-            let mut index = 0;
-            fill_aggregate(ctx, ty, items, &mut index, flat, offset);
-            if index < items.len() {
-                fail(items[index].span(), "too many elements in initializer");
-            }
+    if ctx.is_array_type(ty) {
+        let mut index = 0;
+        fill_aggregate(ctx, ty, items, &mut index, flat, offset);
+        if index < items.len() {
+            report(ctx, items[index].span(), "too many elements in initializer");
         }
-        _ => {
-            // C 允许标量元素外面套花括号；取第一个初始化值，其余忽略。
-            if let Some(first) = items.first() {
-                let value = build_scalar_initializer(ctx, first.clone(), ty.clone());
-                flat[offset] = Some(value);
-            }
+    } else if let Some(first) = items.first() {
+        // C 允许标量元素外面套花括号；取第一个初始化值，其余忽略。
+        let value = build_scalar_initializer(ctx, first.clone(), ty);
+        if let Some(slot) = flat.get_mut(offset) {
+            *slot = Some(value);
         }
     }
 }
@@ -654,17 +728,24 @@ fn fill_element(
 /// 按 C 的花括号省略规则，把初始化器递归展开到行优先的叶子数组里。
 fn fill_aggregate(
     ctx: &mut Context,
-    ty: &P<ValueType>,
+    ty: TypeId,
     items: &[InitNode],
     index: &mut usize,
     flat: &mut [Option<P<Expr>>],
     offset: usize,
 ) {
-    let (element_ty, length) = match &**ty {
-        ValueType::Array(element, length) => (element.clone(), *length),
-        _ => unreachable!("fill_aggregate is only called on array types"),
+    let (element_ty, length) = match ctx.type_value(ty) {
+        ValueType::Array(element, length) => (element, length),
+        _ => {
+            report(
+                ctx,
+                items.first().map(InitNode::span).unwrap_or_default(),
+                "expected an array type",
+            );
+            return;
+        }
     };
-    let element_size = leaf_count(&element_ty);
+    let element_size = ctx.leaf_count_of(element_ty);
 
     for slot in 0..length {
         if *index >= items.len() {
@@ -673,16 +754,18 @@ fn fill_aggregate(
         let slot_offset = offset + slot * element_size;
         match &items[*index] {
             InitNode::List(sub_items, _) => {
-                fill_element(ctx, &element_ty, sub_items, flat, slot_offset);
+                fill_element(ctx, element_ty, sub_items, flat, slot_offset);
                 *index += 1;
             }
             InitNode::Expr(expr) => {
-                if matches!(&*element_ty, ValueType::Array(_, _)) {
+                if ctx.is_array_type(element_ty) {
                     // 花括号省略：用后续的初始化项把这个子聚合填满。
-                    fill_aggregate(ctx, &element_ty, items, index, flat, slot_offset);
+                    fill_aggregate(ctx, element_ty, items, index, flat, slot_offset);
                 } else {
-                    let leaf = leaf_type(&element_ty);
-                    flat[slot_offset] = Some(coerce(ctx, expr.clone(), leaf));
+                    let leaf = ctx.leaf_type_of(element_ty);
+                    if let Some(slot) = flat.get_mut(slot_offset) {
+                        *slot = Some(coerce(ctx, expr.clone(), leaf));
+                    }
                     *index += 1;
                 }
             }
@@ -703,20 +786,20 @@ fn build_array_initializer(
     ctx: &mut Context,
     items: Vec<InitNode>,
     span: Span,
-    ty: P<ValueType>,
+    ty: TypeId,
 ) -> P<Expr> {
-    let total = leaf_count(&ty);
+    let total = ctx.leaf_count_of(ty);
     let mut flat: Vec<Option<P<Expr>>> = vec![None; total];
     let mut index = 0;
-    fill_aggregate(ctx, &ty, &items, &mut index, &mut flat, 0);
+    fill_aggregate(ctx, ty, &items, &mut index, &mut flat, 0);
     if index < items.len() {
-        fail(items[index].span(), "too many elements in initializer");
+        report(ctx, items[index].span(), "too many elements in initializer");
     }
 
-    let leaf = leaf_type(&ty);
+    let leaf = ctx.leaf_type_of(ty);
     let elements = flat
         .into_iter()
-        .map(|element| element.unwrap_or_else(|| zero_expr(ctx, span, leaf.clone())))
+        .map(|element| element.unwrap_or_else(|| zero_expr(ctx, span, leaf)))
         .collect();
 
     let id = ctx.new_node_id();
@@ -728,252 +811,16 @@ fn build_array_initializer(
     })
 }
 
-fn build_initializer(ctx: &mut Context, node: InitNode, ty: P<ValueType>) -> P<Expr> {
-    match &*ty {
-        ValueType::Array(_, _) => match node {
+fn build_initializer(ctx: &mut Context, node: InitNode, ty: TypeId) -> P<Expr> {
+    if ctx.is_array_type(ty) {
+        match node {
             InitNode::List(items, span) => build_array_initializer(ctx, items, span, ty),
-            InitNode::Expr(expr) => fail(expr.span, "array initializer must be brace-enclosed"),
-        },
-        _ => build_scalar_initializer(ctx, node, ty),
-    }
-}
-
-// -- 常量求值 ----------------------------------------------------------------
-
-fn flatten_index(expr: &Expr) -> Option<(&Expr, Vec<&Expr>)> {
-    let mut indices = Vec::new();
-    let mut current = expr;
-    while let ExprKind::Index { array, index } = &current.kind {
-        indices.push(index.as_ref());
-        current = array.as_ref();
-    }
-    indices.reverse();
-    matches!(current.kind, ExprKind::Ref(_)).then_some((current, indices))
-}
-
-fn array_dims(ty: &ValueType) -> Option<Vec<usize>> {
-    let mut dims = Vec::new();
-    let mut current = ty;
-    while let ValueType::Array(element, length) = current {
-        dims.push(*length);
-        current = element;
-    }
-    if matches!(current, ValueType::Int | ValueType::Float) {
-        Some(dims)
+            InitNode::Expr(expr) => {
+                error_expr(ctx, expr.span, "array initializer must be brace-enclosed")
+            }
+        }
     } else {
-        None
-    }
-}
-
-fn eval_const_index(ctx: &Context, expr: &Expr) -> Result<ConstValue, String> {
-    let (base, indices) = flatten_index(expr).ok_or("invalid constant array access")?;
-    let decl = ctx
-        .lookup_ref(base.id)
-        .ok_or("unresolved reference in constant expression")?;
-    let values = match &decl.const_value {
-        Some(ConstValue::Array(values)) => values,
-        _ => return Err(format!("`{}` is not a constant array", decl.ident)),
-    };
-    let dims = array_dims(&decl.ty).ok_or("invalid constant array type")?;
-    if indices.len() != dims.len() {
-        return Err("constant array must be fully indexed".to_string());
-    }
-
-    let mut offset = 0usize;
-    for (index, dimension) in indices.iter().zip(dims.iter()) {
-        let value = eval_const_int(ctx, index)?;
-        if value < 0 || value as usize >= *dimension {
-            return Err("constant array index out of bounds".to_string());
-        }
-        offset = offset * dimension + value as usize;
-    }
-
-    values
-        .get(offset)
-        .cloned()
-        .ok_or_else(|| "constant array index out of bounds".to_string())
-}
-
-fn truthy(value: &ConstValue) -> Result<bool, String> {
-    match value {
-        ConstValue::Int(value) => Ok(*value != 0),
-        ConstValue::Float(value) => Ok(*value != 0.0),
-        ConstValue::Array(_) => Err("array is not a scalar constant".to_string()),
-    }
-}
-
-fn eval_cast(kind: CastKind, value: ConstValue) -> Result<ConstValue, String> {
-    match kind {
-        CastKind::IntToFloat => match value {
-            ConstValue::Int(value) => Ok(ConstValue::Float(value as f32)),
-            other => Ok(other),
-        },
-        CastKind::FloatToInt => match value {
-            ConstValue::Float(value) => Ok(ConstValue::Int(value as i32)),
-            other => Ok(other),
-        },
-        CastKind::LValueToRValue | CastKind::Dependant => Ok(value),
-        CastKind::ArrayToPointer => Err("array-to-pointer conversion is not constant".to_string()),
-    }
-}
-
-fn eval_unary(op: UnaryOpKind, value: ConstValue) -> Result<ConstValue, String> {
-    match op {
-        UnaryOpKind::Plus => Ok(value),
-        UnaryOpKind::Neg => match value {
-            ConstValue::Int(value) => Ok(ConstValue::Int(value.wrapping_neg())),
-            ConstValue::Float(value) => Ok(ConstValue::Float(-value)),
-            ConstValue::Array(_) => Err("cannot negate an array".to_string()),
-        },
-        UnaryOpKind::Not => Ok(ConstValue::Int(i32::from(!truthy(&value)?))),
-    }
-}
-
-fn int_binary(op: BinaryOpKind, lhs: i32, rhs: i32) -> Result<ConstValue, String> {
-    let value = match op {
-        BinaryOpKind::Add => lhs.wrapping_add(rhs),
-        BinaryOpKind::Sub => lhs.wrapping_sub(rhs),
-        BinaryOpKind::Mul => lhs.wrapping_mul(rhs),
-        BinaryOpKind::Div => {
-            if rhs == 0 {
-                return Err("division by zero in constant expression".to_string());
-            }
-            lhs.wrapping_div(rhs)
-        }
-        BinaryOpKind::Mod => {
-            if rhs == 0 {
-                return Err("remainder by zero in constant expression".to_string());
-            }
-            lhs.wrapping_rem(rhs)
-        }
-        BinaryOpKind::Eq => i32::from(lhs == rhs),
-        BinaryOpKind::Neq => i32::from(lhs != rhs),
-        BinaryOpKind::Lt => i32::from(lhs < rhs),
-        BinaryOpKind::Gt => i32::from(lhs > rhs),
-        BinaryOpKind::Leq => i32::from(lhs <= rhs),
-        BinaryOpKind::Geq => i32::from(lhs >= rhs),
-        BinaryOpKind::And | BinaryOpKind::Or => {
-            unreachable!("logical operators evaluated separately")
-        }
-    };
-    Ok(ConstValue::Int(value))
-}
-
-fn float_binary(op: BinaryOpKind, lhs: f32, rhs: f32) -> Result<ConstValue, String> {
-    let value = match op {
-        BinaryOpKind::Add => lhs + rhs,
-        BinaryOpKind::Sub => lhs - rhs,
-        BinaryOpKind::Mul => lhs * rhs,
-        BinaryOpKind::Div => lhs / rhs,
-        BinaryOpKind::Mod => {
-            return Err("remainder requires integer operands".to_string());
-        }
-        BinaryOpKind::Eq => return Ok(ConstValue::Int(i32::from(lhs == rhs))),
-        BinaryOpKind::Neq => return Ok(ConstValue::Int(i32::from(lhs != rhs))),
-        BinaryOpKind::Lt => return Ok(ConstValue::Int(i32::from(lhs < rhs))),
-        BinaryOpKind::Gt => return Ok(ConstValue::Int(i32::from(lhs > rhs))),
-        BinaryOpKind::Leq => return Ok(ConstValue::Int(i32::from(lhs <= rhs))),
-        BinaryOpKind::Geq => return Ok(ConstValue::Int(i32::from(lhs >= rhs))),
-        BinaryOpKind::And | BinaryOpKind::Or => {
-            unreachable!("logical operators evaluated separately")
-        }
-    };
-    Ok(ConstValue::Float(value))
-}
-
-fn eval_binary(
-    ctx: &Context,
-    op: BinaryOpKind,
-    lhs: &P<Expr>,
-    rhs: &P<Expr>,
-) -> Result<ConstValue, String> {
-    if matches!(op, BinaryOpKind::And | BinaryOpKind::Or) {
-        let lhs_value = eval_const(ctx, lhs)?;
-        let lhs_truth = truthy(&lhs_value)?;
-        return match op {
-            BinaryOpKind::And if !lhs_truth => Ok(ConstValue::Int(0)),
-            BinaryOpKind::Or if lhs_truth => Ok(ConstValue::Int(1)),
-            BinaryOpKind::And | BinaryOpKind::Or => {
-                let rhs_value = eval_const(ctx, rhs)?;
-                Ok(ConstValue::Int(i32::from(truthy(&rhs_value)?)))
-            }
-            _ => unreachable!(),
-        };
-    }
-
-    match (eval_const(ctx, lhs)?, eval_const(ctx, rhs)?) {
-        (ConstValue::Int(lhs), ConstValue::Int(rhs)) => int_binary(op, lhs, rhs),
-        (ConstValue::Float(lhs), ConstValue::Float(rhs)) => float_binary(op, lhs, rhs),
-        _ => Err("operands of a constant expression have mismatched types".to_string()),
-    }
-}
-
-/// 对表达式做编译期求值。
-pub fn eval_const(ctx: &Context, expr: &Expr) -> Result<ConstValue, String> {
-    match &expr.kind {
-        ExprKind::IntLiteral(value) => {
-            let value =
-                i32::try_from(*value).map_err(|_| "integer constant out of range".to_string())?;
-            Ok(ConstValue::Int(value))
-        }
-        ExprKind::FloatLiteral(value) => Ok(ConstValue::Float(*value)),
-        ExprKind::Ref(_) => {
-            let decl = ctx
-                .lookup_ref(expr.id)
-                .ok_or("unresolved reference in constant expression")?;
-            decl.const_value
-                .clone()
-                .ok_or_else(|| format!("`{}` is not a constant", decl.ident))
-        }
-        ExprKind::Index { .. } => eval_const_index(ctx, expr),
-        ExprKind::Cast { cast_kind, expr } => {
-            let value = eval_const(ctx, expr)?;
-            eval_cast(*cast_kind, value)
-        }
-        ExprKind::UnaryOp { op, operand } => {
-            let value = eval_const(ctx, operand)?;
-            eval_unary(*op, value)
-        }
-        ExprKind::BinaryOp { op, lhs, rhs } => eval_binary(ctx, *op, lhs, rhs),
-        ExprKind::Call { .. } | ExprKind::InitList(_) => {
-            Err("expression is not a compile-time constant".to_string())
-        }
-    }
-}
-
-/// 求值为 `int` 常量。
-pub fn eval_const_int(ctx: &Context, expr: &Expr) -> Result<i32, String> {
-    match eval_const(ctx, expr)? {
-        ConstValue::Int(value) => Ok(value),
-        ConstValue::Float(_) => Err("expected an `int` constant expression".to_string()),
-        ConstValue::Array(_) => Err("expected a scalar constant expression".to_string()),
-    }
-}
-
-/// 初始化器整体求值为常量值（数组按行优先平铺保存）。
-pub fn const_value_of_initializer(
-    ctx: &Context,
-    initializer: &Expr,
-    ty: &P<ValueType>,
-) -> ConstValue {
-    match &**ty {
-        ValueType::Array(_, _) => {
-            let elements = match &initializer.kind {
-                ExprKind::InitList(elements) => elements,
-                _ => fail(
-                    initializer.span,
-                    "array constant initializer must be brace-enclosed",
-                ),
-            };
-            let values = elements
-                .iter()
-                .map(|element| {
-                    eval_const(ctx, element).unwrap_or_else(|error| fail(element.span, &error))
-                })
-                .collect();
-            ConstValue::Array(values)
-        }
-        _ => eval_const(ctx, initializer).unwrap_or_else(|error| fail(initializer.span, &error)),
+        build_scalar_initializer(ctx, node, ty)
     }
 }
 

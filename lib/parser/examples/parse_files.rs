@@ -5,7 +5,7 @@
 //! cargo run -p sysyust_parser --example parse_files -- <file-or-dir>...
 //! ```
 //!
-//! 目录会被递归遍历，只处理 `.sy` 文件。语法错误与语义错误会分别报告；
+//! 目录会被递归遍历，只处理 `.sy` 文件。语法/语义诊断统一通过 `ParseError` 报告；
 //! 有任一错误时以非零状态退出。
 
 use std::any::Any;
@@ -37,7 +37,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 }
 
 fn main() -> ExitCode {
-    // 语义错误以 panic 报告，这里捕获后统一输出，避免重复打印。
+    // 捕获意外 panic（正常解析错误已通过 ParseError 返回），避免重复打印。
     std::panic::set_hook(Box::new(|_| {}));
 
     let mut files = Vec::new();
@@ -50,8 +50,8 @@ fn main() -> ExitCode {
     }
 
     let total = files.len();
-    let mut syntax_errors = 0;
-    let mut semantic_errors = 0;
+    let mut parse_errors = 0;
+    let mut panics = 0;
 
     for path in files {
         let source = fs::read_to_string(&path).expect("failed to read source file");
@@ -60,20 +60,18 @@ fn main() -> ExitCode {
         })) {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
-                syntax_errors += 1;
-                eprintln!("SYNTAX {}: {error}", path.display());
+                parse_errors += 1;
+                eprintln!("PARSE {}: {error}", path.display());
             }
             Err(payload) => {
-                semantic_errors += 1;
-                eprintln!("SEMANTIC {}: {}", path.display(), panic_message(&*payload));
+                panics += 1;
+                eprintln!("PANIC {}: {}", path.display(), panic_message(&*payload));
             }
         }
     }
 
-    eprintln!(
-        "parsed {total} file(s): syntax_errors={syntax_errors}, semantic_errors={semantic_errors}"
-    );
-    if syntax_errors + semantic_errors == 0 {
+    eprintln!("parsed {total} file(s): parse_errors={parse_errors}, panics={panics}");
+    if parse_errors + panics == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

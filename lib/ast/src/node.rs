@@ -4,8 +4,9 @@
 //! `Stmt` 对应 `Stmt`，`Decl` 对应 `ConstDecl`/`VarDecl`/`FuncDef`，
 //! `Expr` 对应 `Exp`/`LVal`/`ConstExp` 等。
 
-use crate::ast_type::{ConstValue, ExprType, ValueType};
-use crate::ast_util::{Ident, NodeId, Scope, Span, P};
+use crate::ast_type::{ConstValue, ExprType, TypeId};
+use crate::ast_util::{Ident, Span, P};
+use crate::id::NodeId;
 
 /// 编译单元：顶层声明与函数定义的列表（保持源码顺序）。
 pub type TranslateUnit = Vec<P<Decl>>;
@@ -50,11 +51,10 @@ pub enum StmtKind {
     BlockStmt(P<Block>),
 }
 
-/// 语句块，带块作用域。
+/// 语句块。
 #[derive(Debug, Clone)]
 pub struct Block {
-    /// 块作用域；声明在解析时写入。
-    pub scope: P<Scope>,
+    pub span: Span,
     pub stmts: Vec<P<Stmt>>,
 }
 
@@ -132,10 +132,6 @@ pub enum UnaryOpKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CastKind {
-    /// 由上下文决定的隐式转换（例如数组到指针、左值到右值等）。
-    Dependant,
-    /// 左值转换为右值。
-    LValueToRValue,
     /// 数组退化为指向首元素的指针。
     ArrayToPointer,
     /// int 隐式转换为 float。
@@ -151,12 +147,16 @@ pub struct Decl {
     pub ident: Ident,
     pub span: Span,
     pub kind: DeclKind,
-    /// 声明类型：变量为变量自身类型，函数为函数类型。
-    pub ty: P<ValueType>,
+    /// 声明类型：变量为变量自身类型，函数为函数类型（`TypeId`）。
+    pub ty: TypeId,
     /// 是否为 `const` 声明。SysY 的常量必须在编译期求值。
     pub is_const: bool,
-    /// 常量声明在编译期求值后的结果；非 `const` 声明为 `None`。
-    pub const_value: Option<ConstValue>,
+    /// 初始化器折叠后的编译期常量值。
+    ///
+    /// - `const` 声明必须为 `Some`；
+    /// - 全局变量的常量初始化器为 `Some`（供后端直接生成数据段）；
+    /// - 其余情况为 `None`。
+    pub initializer_value: Option<ConstValue>,
 }
 
 #[derive(Debug, Clone)]
@@ -167,14 +167,11 @@ pub enum DeclKind {
     VariableDecl(Option<P<Expr>>),
 }
 
-/// 函数。
+/// 函数体。返回类型与参数类型由对应 `Decl.ty` 的 `Func` 类型给出。
 #[derive(Debug, Clone)]
 pub struct Function {
-    pub return_type: P<ValueType>,
     /// 形参声明；数组形参的类型表示为 `Pointer(数组元素类型)`。
     pub params: Vec<P<Decl>>,
     /// `None` 表示运行时库/内建函数（没有函数体）。
     pub body: Option<P<Block>>,
-    /// 函数参数所在的作用域；内建函数没有。
-    pub scope: Option<P<Scope>>,
 }

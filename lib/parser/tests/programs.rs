@@ -2,10 +2,11 @@
 
 use sysyust_ast::ast_type::{ConstValue, ValueType};
 use sysyust_ast::ast_util::P;
+use sysyust_ast::id::DeclId;
 use sysyust_ast::node::{Decl, DeclKind, ExprKind, Function, StmtKind};
-use sysyust_parser::{parse, ParseOutput};
+use sysyust_parser::{parse, Program};
 
-fn find_decl<'a>(output: &'a ParseOutput, name: &str) -> &'a P<Decl> {
+fn find_decl<'a>(output: &'a Program, name: &str) -> &'a P<Decl> {
     output
         .unit
         .iter()
@@ -13,28 +14,28 @@ fn find_decl<'a>(output: &'a ParseOutput, name: &str) -> &'a P<Decl> {
         .unwrap_or_else(|| panic!("declaration `{name}` not found"))
 }
 
-fn find_function<'a>(output: &'a ParseOutput, name: &str) -> &'a Function {
+fn find_function<'a>(output: &'a Program, name: &str) -> &'a Function {
     match &find_decl(output, name).kind {
         DeclKind::FunctionDecl(function) => function,
         DeclKind::VariableDecl(_) => panic!("`{name}` is not a function"),
     }
 }
 
-fn const_int(output: &ParseOutput, name: &str) -> i32 {
-    match &find_decl(output, name).const_value {
+fn const_int(output: &Program, name: &str) -> i32 {
+    match &find_decl(output, name).initializer_value {
         Some(ConstValue::Int(value)) => *value,
         other => panic!("`{name}` is not an int constant: {other:?}"),
     }
 }
 
-fn const_float(output: &ParseOutput, name: &str) -> f32 {
-    match &find_decl(output, name).const_value {
+fn const_float(output: &Program, name: &str) -> f32 {
+    match &find_decl(output, name).initializer_value {
         Some(ConstValue::Float(value)) => *value,
         other => panic!("`{name}` is not a float constant: {other:?}"),
     }
 }
 
-fn function_body<'a>(output: &'a ParseOutput, name: &str) -> &'a P<sysyust_ast::node::Block> {
+fn function_body<'a>(output: &'a Program, name: &str) -> &'a P<sysyust_ast::node::Block> {
     find_function(output, name)
         .body
         .as_ref()
@@ -76,16 +77,16 @@ fn parses_globals_constants_and_keyword_free_arrays() {
     assert_eq!(const_int(&output, "M"), 4);
 
     let a = find_decl(&output, "a");
-    match &*a.ty {
+    match output.type_of(a.ty) {
         ValueType::Array(element, length) => {
             assert_eq!(*length, 4);
-            assert!(matches!(&**element, ValueType::Int));
+            assert!(matches!(output.type_of(*element), ValueType::Int));
         }
         other => panic!("expected an int array, got {other:?}"),
     }
 
     let f = find_decl(&output, "f");
-    assert!(matches!(&*f.ty, ValueType::Float));
+    assert!(matches!(output.type_of(f.ty), ValueType::Float));
 }
 
 #[test]
@@ -230,23 +231,24 @@ fn parses_functions_with_array_parameters_and_recursion() {
 
     let fact = find_function(&output, "fact");
     assert_eq!(fact.params.len(), 1);
-    assert!(matches!(&*fact.params[0].ty, ValueType::Int));
+    assert!(matches!(output.type_of(fact.params[0].ty), ValueType::Int));
 
     let sum = find_function(&output, "sum");
     assert_eq!(sum.params.len(), 2);
-    match &*sum.params[0].ty {
-        ValueType::Pointer(element) => assert!(matches!(&**element, ValueType::Int)),
+    match output.type_of(sum.params[0].ty) {
+        ValueType::Pointer(element) => {
+            assert!(matches!(output.type_of(*element), ValueType::Int));
+        }
         other => panic!("expected an int pointer parameter, got {other:?}"),
     }
-    assert!(matches!(&*sum.params[1].ty, ValueType::Int));
+    assert!(matches!(output.type_of(sum.params[1].ty), ValueType::Int));
 
     // 递归自引用应该在函数构造完成后被链接到函数声明。
     let fact_decl = find_decl(&output, "fact");
     let self_refs = output
-        .context
-        .ref_links()
+        .ref_links
         .values()
-        .filter(|decl| P::ptr_eq(decl, fact_decl))
+        .filter(|decl_id| **decl_id == DeclId::new(fact_decl.id))
         .count();
     assert!(self_refs >= 1, "recursive call was not linked");
 }
@@ -285,11 +287,11 @@ fn const_arrays_can_be_used_in_constant_expressions() {
     "#;
     let output = parse(source).unwrap();
 
-    match &*find_decl(&output, "b").ty {
+    match output.type_of(find_decl(&output, "b").ty) {
         ValueType::Array(_, length) => assert_eq!(*length, 4),
         other => panic!("expected an int array, got {other:?}"),
     }
-    match &*find_decl(&output, "c").ty {
+    match output.type_of(find_decl(&output, "c").ty) {
         ValueType::Array(_, length) => assert_eq!(*length, 7),
         other => panic!("expected an int array, got {other:?}"),
     }
@@ -334,13 +336,62 @@ fn reports_syntax_errors() {
 }
 
 #[test]
-#[should_panic]
 fn rejects_undefined_identifier() {
-    let _ = parse("int main() { return x; }");
+    let error = parse("int main() { return x; }").unwrap_err();
+    assert!(error.message().contains("undefined identifier"), "{error}");
 }
 
 #[test]
-#[should_panic]
 fn rejects_assignment_to_a_constant() {
-    let _ = parse("const int X = 1; int main() { X = 2; return 0; }");
+    let error = parse("const int X = 1; int main() { X = 2; return 0; }").unwrap_err();
+    assert!(
+        error.message().contains("cannot assign to constant"),
+        "{error}"
+    );
+}
+
+#[test]
+fn folds_global_initializers_for_backends() {
+    let source = r#"
+        const int N = 3;
+        int g = N + 1;
+        int a[3] = {N, 1 + 2, N * 2};
+        float f = 1 + 2;
+        int main() {
+            return g;
+        }
+    "#;
+    let output = parse(source).unwrap();
+    output.validate().expect("program should validate");
+
+    match &find_decl(&output, "g").initializer_value {
+        Some(ConstValue::Int(value)) => assert_eq!(*value, 4),
+        other => panic!("expected folded int for `g`, got {other:?}"),
+    }
+    match &find_decl(&output, "a").initializer_value {
+        Some(ConstValue::Array(values)) => {
+            assert_eq!(
+                values,
+                &vec![ConstValue::Int(3), ConstValue::Int(3), ConstValue::Int(6)]
+            );
+        }
+        other => panic!("expected folded array for `a`, got {other:?}"),
+    }
+    match &find_decl(&output, "f").initializer_value {
+        Some(ConstValue::Float(value)) => assert_eq!(*value, 3.0),
+        other => panic!("expected folded float for `f`, got {other:?}"),
+    }
+
+    // Program 的引用链接是 NodeId -> DeclId，常量求值可以通过声明表解析 Ref。
+    assert!(output
+        .decl(DeclId::new(find_decl(&output, "g").id))
+        .is_some());
+    let g_initializer = match &find_decl(&output, "g").kind {
+        DeclKind::VariableDecl(Some(initializer)) => initializer,
+        other => panic!("expected an initialized variable, got {other:?}"),
+    };
+    assert_eq!(
+        output.eval_const(g_initializer).unwrap(),
+        ConstValue::Int(4)
+    );
 }

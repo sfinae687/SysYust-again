@@ -12,12 +12,13 @@
 //! 语义错误（未定义标识符、类型不匹配等）目前以 panic 形式报告；语法错误通过
 //! `Result` 返回。
 
-use sysyust_ast::ast_type::ValueType;
-use sysyust_ast::ast_util::{Ident, Scope, Span, P};
-use sysyust_ast::context::Context;
-use sysyust_ast::node::{BinaryOpKind, Block, Decl, Expr, Stmt, TranslateUnit, UnaryOpKind};
+use sysyust_ast::ast_type::TypeId;
+use sysyust_ast::ast_util::{Ident, Span, P};
+use sysyust_ast::node::{BinaryOpKind, Block, Decl, Expr, Stmt, UnaryOpKind};
+use sysyust_ast::Program;
 
 use crate::builder::{self, InitNode};
+use crate::context::{Context, Diagnostic};
 
 fn int_with_radix(digits: &str, radix: u32) -> Result<i64, &'static str> {
     i64::from_str_radix(digits, radix).map_err(|_| "integer literal out of range")
@@ -71,54 +72,79 @@ fn parse_hex_float(text: &str) -> Result<f32, &'static str> {
 
 use std::fmt;
 
-/// 语法错误。
+/// 解析错误，可能包含多条语法/语义诊断。
 ///
 /// 说明：rust-peg 的入口规则在失败时会为了生成错误信息再解析一遍，而本解析器
 /// 的动作有副作用（建符号表），因此这里改用"永远成功 + 返回解析进度"的入口规则，
 /// 由 [`parse`] 统一报告错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
-    pub offset: usize,
-    pub line: usize,
-    pub column: usize,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl ParseError {
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
+    }
+
+    pub fn message(&self) -> String {
+        self.diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "syntax error at {}:{} (offset {})",
-            self.line, self.column, self.offset
-        )
+        write!(f, "{}", self.message())
     }
 }
 
 impl std::error::Error for ParseError {}
 
-/// 一次解析的结果。
-pub struct ParseOutput {
-    pub unit: TranslateUnit,
-    /// 保留了作用域、引用链接、内建函数等信息，供后续 pass 使用。
-    pub context: Context,
-}
-
 /// 解析整个 SysY 源文件。
-pub fn parse(source: &str) -> Result<ParseOutput, ParseError> {
+pub fn parse(source: &str) -> Result<Program, ParseError> {
     let mut context = Context::new();
     context.set_source(source);
     let (end, item_count) = sysy::translate_unit(source, &mut context)
         .expect("the entry rule is total and never fails");
+    let mut diagnostics = context.take_diagnostics();
     if item_count == 0 || end != source.len() {
         let offset = if item_count == 0 { 0 } else { end };
-        let loc = context.loc(offset);
-        return Err(ParseError {
-            offset,
-            line: loc.line,
-            column: loc.column,
+        let span = context.span(offset, offset);
+        diagnostics.push(Diagnostic {
+            span,
+            message: "unexpected token".to_string(),
         });
     }
-    let unit = context.take_unit();
-    Ok(ParseOutput { unit, context })
+    if !diagnostics.is_empty() {
+        return Err(ParseError { diagnostics });
+    }
+
+    let program = context.into_program();
+    if let Err(errors) = program.validate() {
+        let diagnostics = errors
+            .into_iter()
+            .map(|message| Diagnostic {
+                span: sysyust_ast::ast_util::Span::default(),
+                message,
+            })
+            .collect();
+        return Err(ParseError { diagnostics });
+    }
+    if let Err(issues) = program.validate_semantics() {
+        let diagnostics = issues
+            .into_iter()
+            .map(|issue| Diagnostic {
+                span: issue.span,
+                message: issue.message,
+            })
+            .collect();
+        return Err(ParseError { diagnostics });
+    }
+    Ok(program)
 }
 
 peg::parser! {
@@ -248,11 +274,11 @@ peg::parser! {
 
         // -- 类型 ------------------------------------------------------------
 
-        rule btype() -> P<ValueType>
+        rule btype() -> TypeId
             = kw_int() { ctx.int_type() }
             / kw_float() { ctx.float_type() }
 
-        rule func_type() -> P<ValueType>
+        rule func_type() -> TypeId
             = kw_void() { ctx.void_type() }
             / btype()
 
@@ -337,8 +363,7 @@ peg::parser! {
             / stmt_simple()
 
         rule stmt_block() -> P<Stmt>
-            = start:position!() block:block() end:position!()
-              { builder::block_stmt(ctx, ctx.span(start, end), block) }
+            = block:block() { builder::block_stmt(ctx, block) }
 
         rule stmt_if() -> P<Stmt>
             = start:position!() kw_if() lp() condition:expr() rp() then_branch:stmt()
@@ -370,17 +395,12 @@ peg::parser! {
 
         rule block_open() = lbrace() { ctx.push_scope(); }
 
-        rule block_close() -> P<Scope>
-            = rbrace()
-              {
-                  let scope = ctx.current_scope();
-                  ctx.pop_scope();
-                  scope
-              }
+        rule block_close()
+            = rbrace() { ctx.pop_scope(); }
 
         rule block() -> P<Block>
-            = block_open() items:block_item()* close:block_close()
-              { P::new(Block { scope: close, stmts: items.into_iter().flatten().collect() }) }
+            = start:position!() block_open() items:block_item()* block_close() end:position!()
+              { P::new(Block { span: ctx.span(start, end), stmts: items.into_iter().flatten().collect() }) }
 
         rule block_item() -> Vec<P<Stmt>>
             = d:decl()
@@ -399,27 +419,27 @@ peg::parser! {
             / start:position!() lbrace() items:init_items()? rbrace() end:position!() skip()
               { InitNode::List(items.unwrap_or_default(), ctx.span(start, end)) }
 
-        rule const_def_list(base: P<ValueType>) -> Vec<P<Decl>>
-            = first:const_def(base.clone()) rest:(comma() next:const_def(base.clone()) { next })*
+        rule const_def_list(base: TypeId) -> Vec<P<Decl>>
+            = first:const_def(base) rest:(comma() next:const_def(base) { next })*
               {
                   let mut defs = vec![first];
                   defs.extend(rest);
                   defs
               }
 
-        rule const_def(base: P<ValueType>) -> P<Decl>
+        rule const_def(base: TypeId) -> P<Decl>
             = start:position!() name:ident_span() dims:dims() equals() initializer:init_val() end:position!()
               { builder::variable_decl(ctx, ctx.span(start, end), base, name, dims, Some(initializer), true) }
 
-        rule var_def_list(base: P<ValueType>) -> Vec<P<Decl>>
-            = first:var_def(base.clone()) rest:(comma() next:var_def(base.clone()) { next })*
+        rule var_def_list(base: TypeId) -> Vec<P<Decl>>
+            = first:var_def(base) rest:(comma() next:var_def(base) { next })*
               {
                   let mut defs = vec![first];
                   defs.extend(rest);
                   defs
               }
 
-        rule var_def(base: P<ValueType>) -> P<Decl>
+        rule var_def(base: TypeId) -> P<Decl>
             = start:position!() name:ident_span() dims:dims()
               initializer:(equals() value:init_val() { value })?
               end:position!()
@@ -445,25 +465,24 @@ peg::parser! {
                   params
               }
 
-        rule func_head() -> (P<ValueType>, (Ident, Span), Vec<P<Decl>>, P<ValueType>)
+        rule func_head() -> ((Ident, Span), Vec<P<Decl>>, TypeId)
             = return_type:func_type() name:ident_span() lp() params:param_list()? rp()
               {
                   let params = params.unwrap_or_default();
-                  let param_tys = params.iter().map(|param| param.ty.clone()).collect();
-                  let function_ty = ctx.func_type(return_type.clone(), param_tys);
-                  ctx.begin_function(name.0.clone(), function_ty.clone(), return_type.clone());
+                  let param_tys = params.iter().map(|param| param.ty).collect();
+                  let function_ty = ctx.func_type(return_type, param_tys);
+                  ctx.begin_function(name.0.clone(), function_ty, return_type);
                   ctx.push_scope();
                   for param in &params {
                       ctx.declare_local(param.clone());
                   }
-                  (return_type, name, params, function_ty)
+                  (name, params, function_ty)
               }
 
         rule func_def()
             = start:position!() head:func_head() body:block() end:position!()
               {
-                  let (return_type, name, params, function_ty) = head;
-                  let scope = ctx.current_scope();
+                  let (name, params, function_ty) = head;
                   ctx.pop_scope();
                   let span = ctx.span(start, end);
                   let decl = builder::function_decl(
@@ -471,10 +490,8 @@ peg::parser! {
                       builder::FunctionParts {
                           span,
                           ident: name.0,
-                          return_type,
                           params,
                           body,
-                          scope,
                           ty: function_ty,
                       },
                   );
@@ -501,7 +518,7 @@ peg::parser! {
 #[cfg(test)]
 mod tests {
     use super::sysy;
-    use sysyust_ast::context::Context;
+    use crate::context::Context;
 
     fn assert_close(actual: f32, expected: f32) {
         assert!(

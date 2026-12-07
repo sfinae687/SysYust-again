@@ -168,7 +168,7 @@ fn syntax_error_cases() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// 语法上合法、但当前解析器会因语义错误而 panic 的用例。
+/// 语法上合法、但应产生语义诊断的用例。
 fn semantic_error_cases() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
@@ -216,6 +216,23 @@ fn semantic_error_cases() -> Vec<(&'static str, &'static str, &'static str)> {
             "int f() { return 1; } int g = f(); int main() { return 0; }",
             "not a compile-time constant",
         ),
+        ("missing_main", "int f() { return 0; }", "main"),
+        (
+            "main_with_parameters",
+            "int main(int x) { return x; }",
+            "must not take parameters",
+        ),
+        ("void_main", "void main() { }", "must return `int`"),
+        (
+            "break_outside_loop",
+            "int main() { break; return 0; }",
+            "only allowed inside a loop",
+        ),
+        (
+            "continue_outside_loop",
+            "int main() { continue; return 0; }",
+            "only allowed inside a loop",
+        ),
     ]
 }
 
@@ -240,19 +257,34 @@ fn rejects_syntax_errors() {
 #[test]
 fn reports_semantic_errors() {
     for (name, source, expected) in semantic_error_cases() {
-        let result = std::panic::catch_unwind(|| parse(source));
-        let payload = match result {
+        let error = match parse(source) {
             Ok(_) => panic!("`{name}` should be rejected"),
-            Err(payload) => payload,
+            Err(error) => error,
         };
-        let message = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
+        let message = error.message();
         assert!(
             message.contains(expected),
-            "`{name}` panic message should contain `{expected}`, got `{message}`"
+            "`{name}` diagnostic should contain `{expected}`, got `{message}`"
         );
     }
+}
+
+#[test]
+fn collects_multiple_diagnostics_without_panicking() {
+    let error = parse("int main() { int x; int x; y = 1; return z; }").unwrap_err();
+    assert!(
+        error.diagnostics().len() >= 2,
+        "expected multiple diagnostics, got {error}"
+    );
+    let message = error.message();
+    assert!(message.contains("duplicate variable"), "{message}");
+    assert!(message.contains("undefined identifier"), "{message}");
+}
+
+#[test]
+fn syntax_errors_have_source_locations() {
+    let error = parse("int main() { return 0; ").unwrap_err();
+    let diagnostic = error.diagnostics().last().expect("a diagnostic");
+    assert_eq!(diagnostic.span.start.line, 1);
+    assert!(!error.message().is_empty());
 }
