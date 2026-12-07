@@ -1,0 +1,16 @@
+[package]
+name = "sysyust_koopa_ir"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.81.0"
+description = "Optional Koopa IR adapter for SysYust (not the primary IR)"
+license = "GPL-3.0"
+
+[features]
+default = []
+# 只有显式启用该 feature 时才会编译外部 koopa crate。
+# `sysyust_ir` / `ir_emitter` / `codegen` 默认都不依赖它。
+koopa = ["dep:koopa"]
+
+[dependencies]
+koopa = { workspace = true, optional = true }

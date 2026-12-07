@@ -9,11 +9,17 @@ members= [
     "lib/util",
     "lib/ast",
     "lib/ir",
+    "lib/koopa_ir",
     "lib/ir_emitter",
     "lib/interpreter",
     "lib/codegen",
     "lib/parser",
 ]
 
+[workspace.dependencies]
+koopa = "=0.0.11"
+
 [dependencies]
 clap = { version = "4.5.30", features = ["derive"] }
+sysyust_ast = { path = "lib/ast" }
+sysyust_parser = { path = "lib/parser" }

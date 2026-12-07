@@ -9,10 +9,11 @@
 - `util` 通用工具
 - `ast` 纯 AST 表示（`TypeId`/`TypeTable` 类型驻留、节点、常量值、`Program`、常量求值、pretty）
 - `parser` 解析器
-- `interpreter` 解释器
-- `ir` IR 表示
-- `ir_emitter` AST → IR 转换
-- `codegen` 代码生成器
+- `interpreter` AST 解释器（语义参考实现）
+- `ir` **主 IR**：LLVM IR 子集/自研 typed SSA IR（规划）
+- `koopa_ir` Koopa IR 可选适配层（默认不参与构建，仅实验/参考）
+- `ir_emitter` AST → 主 IR 转换（规划）
+- `codegen` 主 IR → RISC-V 代码生成（规划）
 
 ## 语言规范
 
@@ -34,6 +35,12 @@
 - [x] 解析错误恢复：语法/语义诊断通过 `ParseError { diagnostics }` 返回，不再 panic
 - [x] 语义检查：`int main()` 签名、`break`/`continue` 的循环上下文；缺失 `return` 暂作为可选 lint（官方用例中存在依赖 C 未定义行为的写法）
 - [ ] IR / 解释器 / RISC-V 后端
+  - [x] 主 IR 选型与 crate 边界（LLVM IR 子集/自研，详见 [docs/ir-architecture.md](docs/ir-architecture.md)）
+  - [x] Koopa IR 可选适配骨架（`koopa` 依赖 optional + feature，默认不参与构建，详见 [docs/koopa-ir.md](docs/koopa-ir.md)）
+  - [ ] 主 IR 类型/指令/verifier 实现
+  - [ ] AST → 主 IR lowering
+  - [ ] 主 IR → RISC-V codegen
+  - [ ] float 类型/运算（主 IR 支持；Koopa 0.0.11 无 float）
 
 > 解析器已对官方公开样例与运行时库中的 258 个 `.sy` 文件完成解析校验（全部通过）。
 
@@ -48,6 +55,31 @@
 - **暂不引入 arena / 两阶段 sema**：当前规模下 `Rc` 树 + 驻留表已经足够；等出现
   大量 AST 重写、增量编译或并行分析需求时，再把节点改为 arena/索引式并拆分 sema。
   这属于后续优化，不影响当前编译流程。
+
+## 主 IR 与 Koopa IR（规划，尚未实现）
+
+**主 IR 不是 Koopa IR**。主 IR 放在 `sysyust_ir`，语义上是 LLVM IR 的一个受限子集，
+实现上优先做自研 typed SSA IR（`i32`/`f32`、数组、指针、基本块、显式 `load/store`），
+不依赖 LLVM 库。这样可以直接支持 SysY2022 的 `float`，并为后续接入 LLVM 导出层留出空间。
+详见 [docs/ir-architecture.md](docs/ir-architecture.md)。
+
+Koopa IR 只是**可选的实验/参考目标**：
+
+```text
+默认链路：
+  sysyust_ast → sysyust_ir_emitter → sysyust_ir → sysyust_codegen
+
+可选、默认关闭：
+  sysyust_koopa_ir（feature = "koopa"）→ 外部 koopa
+```
+
+- `sysyust_ir` 不依赖 Koopa，`ir_emitter` / `codegen` 也不直接依赖 `koopa`；
+- `sysyust_koopa_ir` 的 `koopa` 依赖是 **optional**，默认 workspace 不编译它；
+- 启用方式：`cargo check -p sysyust_koopa_ir --features koopa`。
+
+Koopa 0.0.11 的 `TypeKind` 只有 `Int32`/`Unit`/`Array`/`Pointer`/`Function`，
+没有 `float`，所以它不能作为 SysY2022 的唯一 IR；这进一步确认了主 IR 自研/LLVM 子集的方向。
+Koopa 的映射和实验方案见 [docs/koopa-ir.md](docs/koopa-ir.md)。
 
 ## 用法
 
@@ -77,6 +109,27 @@ match sysyust_parser::parse(source) {
     }
 }
 ```
+
+## 命令行驱动
+
+根 package 提供了一个最小可用的驱动：
+
+```sh
+# 解析并打印 AST（当前唯一已实现的 target）
+cargo run -- --ast path/to/file.sy
+
+# 其余后端先用驱动检查“能解析”，但会报告尚未实现
+cargo run -- --interpreter path/to/file.sy
+cargo run -- --llvm-ir-dump path/to/file.sy
+cargo run -- --riscv path/to/file.sy
+```
+
+行为：
+
+- 读取源文件 → `sysyust_parser::parse`；
+- 语法/语义错误输出 `文件:行:列: 消息` 到 stderr，退出码 1；
+- `--ast` 用 `sysyust_ast::pretty` 输出到 stdout，退出码 0；
+- 其余 target 解析成功后明确报告 “not implemented yet”，退出码 1，避免静默假装成功。
 
 ## 测试
 
