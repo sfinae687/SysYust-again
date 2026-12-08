@@ -10,8 +10,8 @@
 - `ast` 纯 AST 表示（`TypeId`/`TypeTable` 类型驻留、节点、常量值、`Program`、常量求值、pretty）
 - `parser` 解析器
 - `interpreter` AST 解释器（语义参考实现）
-- `ir` **主 IR**：LLVM IR 子集/自研 typed SSA IR（规划）
-- `koopa_ir` Koopa IR 可选适配层（默认不参与构建，仅实验/参考）
+- `ir` **主 IR**：LLVM IR 子集/自研 typed SSA IR（I0/I1 已实现：类型/值/Builder/Verifier/LLVM dump）
+- `koopa_ir` Koopa IR 可选适配层（默认不参与构建，仅实验/参考；启用 feature 时提供 Koopa 文本 parse/dump）
 - `ir_emitter` AST → 主 IR 转换（规划）
 - `codegen` 主 IR → RISC-V 代码生成（规划）
 
@@ -35,9 +35,15 @@
 - [x] 解析错误恢复：语法/语义诊断通过 `ParseError { diagnostics }` 返回，不再 panic
 - [x] 语义检查：`int main()` 签名、`break`/`continue` 的循环上下文；缺失 `return` 暂作为可选 lint（官方用例中存在依赖 C 未定义行为的写法）
 - [ ] IR / 解释器 / RISC-V 后端
-  - [x] 主 IR 选型与 crate 边界（LLVM IR 子集/自研，详见 [docs/ir-architecture.md](docs/ir-architecture.md)）
-  - [x] Koopa IR 可选适配骨架（`koopa` 依赖 optional + feature，默认不参与构建，详见 [docs/koopa-ir.md](docs/koopa-ir.md)）
-  - [ ] 主 IR 类型/指令/verifier 实现
+  - [x] 主 IR 选型与 crate 边界、内存模型/数据布局定义（LLVM IR 子集/自研，
+        详见 [docs/ir-architecture.md](docs/ir-architecture.md)；
+        内存格式审查记录见 [docs/ir-design-review.md](docs/ir-design-review.md)）
+  - [x] Koopa IR 可选适配层：`koopa` 依赖 optional + feature（默认不参与构建）；
+        提供 re-export、Koopa 文本 parse/dump/round-trip 与测试（`cargo test-koopa`），
+        不做 AST/主 IR → Koopa 的 lowering，详见 [docs/koopa-ir.md](docs/koopa-ir.md)
+  - [x] 主 IR 类型/指令/值 arena、`ModuleBuilder`/`FunctionBuilder`、全量 verifier、
+        LLVM 语法 dump（含块参数降 phi、`inbounds` GEP、float 特殊值）；测试与 dump
+        均通过 `llvm-as` 校验
   - [ ] AST → 主 IR lowering
   - [ ] 主 IR → RISC-V codegen
   - [ ] float 类型/运算（主 IR 支持；Koopa 0.0.11 无 float）
@@ -56,12 +62,35 @@
   大量 AST 重写、增量编译或并行分析需求时，再把节点改为 arena/索引式并拆分 sema。
   这属于后续优化，不影响当前编译流程。
 
-## 主 IR 与 Koopa IR（规划，尚未实现）
+## 主 IR 与 Koopa IR
 
 **主 IR 不是 Koopa IR**。主 IR 放在 `sysyust_ir`，语义上是 LLVM IR 的一个受限子集，
 实现上优先做自研 typed SSA IR（`i32`/`f32`、数组、指针、基本块、显式 `load/store`），
 不依赖 LLVM 库。这样可以直接支持 SysY2022 的 `float`，并为后续接入 LLVM 导出层留出空间。
 详见 [docs/ir-architecture.md](docs/ir-architecture.md)。
+
+I0/I1 已经实现（`lib/ir`，约 5k 行含测试）：
+
+```rust
+use sysyust_ir::{
+    Constant, DefaultModuleBuilder, DefaultVerifier, FunctionBuilder, FunctionType,
+    Instruction, IrVerifier, ModuleBuilder, Terminator, TypeId,
+};
+
+let mut mb = DefaultModuleBuilder::rv64()?;
+let f = mb.add_function("main".into(), FunctionType::new(vec![], TypeId::I32))?;
+{
+    let mut fb = mb.function_builder(f)?;
+    let entry = fb.new_block(None, vec![])?;
+    let value = fb.constant(Constant::Int(42))?;
+    fb.set_terminator(entry, Terminator::Return(Some(value)))?;
+}
+let module = mb.into_module();
+DefaultVerifier::new().verify_module(&module)?;
+let llvm_text = sysyust_ir::dump_module(&module);
+```
+
+AST → 主 IR lowering 与 RISC-V codegen 仍在规划中。
 
 Koopa IR 只是**可选的实验/参考目标**：
 
@@ -74,6 +103,8 @@ Koopa IR 只是**可选的实验/参考目标**：
 ```
 
 - `sysyust_ir` 不依赖 Koopa，`ir_emitter` / `codegen` 也不直接依赖 `koopa`；
+- 适配层已提供 Koopa 文本 parse/dump（feature `koopa`）与 round-trip 测试；
+  但**没有** AST/主 IR → Koopa 的 lowering，也**不进入**默认链路；
 - `sysyust_koopa_ir` 的 `koopa` 依赖是 **optional**，默认 workspace 不编译它；
 - workspace 使用 `resolver = "2"`，root 提供便捷 feature `koopa`（聚合
   `sysyust_koopa_ir/koopa`）；Cargo 本身没有 workspace 级 feature。
