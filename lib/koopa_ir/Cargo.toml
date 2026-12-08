@@ -8,8 +8,6 @@ license = "GPL-3.0"
 
 [features]
 default = []
-# 只有显式启用该 feature 时才会编译外部 koopa crate。
-# `sysyust_ir` / `ir_emitter` / `codegen` 默认都不依赖它。
 koopa = ["dep:koopa"]
 
 [dependencies]
