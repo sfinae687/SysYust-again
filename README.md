@@ -13,7 +13,7 @@
 - `ir` **主 IR**：LLVM IR 子集/自研 typed SSA IR（I0/I1 已实现：类型/值/Builder/Verifier/LLVM dump）
 - `koopa_ir` Koopa IR 可选适配层（默认不参与构建，仅实验/参考；启用 feature 时提供 Koopa 文本 parse/dump）
 - `ir_emitter` AST → 主 IR 转换（规划）
-- `codegen` 主 IR → RISC-V 代码生成（规划）
+- `codegen` RISC-V 代码生成（C0 表示层已完成：MIR/Asm/ABI/printer；lowering/寄存器分配规划中）
 
 ## 语言规范
 
@@ -45,7 +45,10 @@
         LLVM 语法 dump（含块参数降 phi、`inbounds` GEP、float 特殊值）；测试与 dump
         均通过 `llvm-as` 校验
   - [ ] AST → 主 IR lowering
-  - [ ] 主 IR → RISC-V codegen
+  - [x] RISC-V codegen 表示层（C0）：MIR/Asm/ABI/寄存器/操作数/栈帧表示、
+        确定性 GNU as printer，并用真实汇编器校验；详见 [docs/codegen-design.md](docs/codegen-design.md)
+  - [ ] IR → MIR lowering、帧布局/寄存器分配/序言尾声（C1–C3）
+  - [ ] 端到端 RISC-V 运行与官方用例（C4）
   - [ ] float 类型/运算（主 IR 支持；Koopa 0.0.11 无 float）
 
 > 解析器已对官方公开样例与运行时库中的 258 个 `.sy` 文件完成解析校验（全部通过）。

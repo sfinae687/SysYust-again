@@ -687,7 +687,9 @@ codegen 决定（IR 不规定）：
   `f32` 参数用 `fa0`–`fa7`，超出部分按 8 字节槽入栈；返回值用 `a0`/`fa0`；
   `ra`/`s0` 等保存寄存器按 8 字节保存；局部 `alloca` 按对象自身 `align_of` 分配
   （`i32`/`f32` 可用 4 字节槽，不必强制 8 字节）；
-- dump/codegen 输出必须确定性：全局按声明顺序、函数按定义顺序、`alloca` 按出现顺序。
+- dump/codegen 输出必须确定性：全局按声明顺序、函数按定义顺序、`alloca` 按出现顺序；
+- 代码生成侧的两层表示（MIR/Asm）、ABI 常量表、打印格式与 C1–C4 计划见
+  [codegen-design.md](codegen-design.md)。
 
 ### verifier 的内存检查清单
 
@@ -1184,7 +1186,7 @@ Koopa IR 只是**可选实验目标**：
 | I2 | int-only AST → 主 IR | IR snapshot / interpreter 对照 | 未开始 |
 | I3 | 数组、全局变量、控制流、函数调用 | 官方 int 用例 | 未开始 |
 | I4 | float 类型与运算 | 官方 float 用例 | 未开始 |
-| I5 | RISC-V codegen（主 IR → asm） | qemu/spike 运行对比 | 未开始 |
+| I5 | RISC-V codegen（主 IR → asm） | qemu/spike 运行对比 | 表示层 C0 已完成（见 codegen-design.md） |
 | I6 | 寄存器分配与性能优化 | performance 用例 | 未开始 |
 
 ## 已确定的实现约定
