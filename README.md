@@ -75,7 +75,25 @@ Koopa IR 只是**可选的实验/参考目标**：
 
 - `sysyust_ir` 不依赖 Koopa，`ir_emitter` / `codegen` 也不直接依赖 `koopa`；
 - `sysyust_koopa_ir` 的 `koopa` 依赖是 **optional**，默认 workspace 不编译它；
-- 启用方式：`cargo check -p sysyust_koopa_ir --features koopa`。
+- workspace 使用 `resolver = "2"`，root 提供便捷 feature `koopa`（聚合
+  `sysyust_koopa_ir/koopa`）；Cargo 本身没有 workspace 级 feature。
+
+```sh
+# 只验证适配层
+cargo check -p sysyust_koopa_ir --features koopa
+cargo check-koopa          # .cargo/config.toml 中的别名
+cargo clippy-koopa
+cargo test-koopa
+
+# 通过根 package 聚合开关
+cargo check -p SysYust-again --features koopa
+
+# workspace 中启用同名 feature（只对定义了该 feature 的成员生效）
+cargo check --workspace --features koopa
+```
+
+feature 配置表、`docs.rs` 元数据和依赖解析注意事项见
+[docs/koopa-ir.md](docs/koopa-ir.md)。
 
 Koopa 0.0.11 的 `TypeKind` 只有 `Int32`/`Unit`/`Array`/`Pointer`/`Function`，
 没有 `float`，所以它不能作为 SysY2022 的唯一 IR；这进一步确认了主 IR 自研/LLVM 子集的方向。

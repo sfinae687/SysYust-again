@@ -1,0 +1,6 @@
+# Koopa IR 是可选实验依赖。Cargo 没有“workspace 级 feature”，
+# 因此这里提供几个固定入口；默认构建不会触发这些命令。
+[alias]
+check-koopa = "check -p sysyust_koopa_ir --features koopa"
+clippy-koopa = "clippy -p sysyust_koopa_ir --features koopa --all-targets"
+test-koopa = "test -p sysyust_koopa_ir --features koopa"

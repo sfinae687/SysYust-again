@@ -11,6 +11,8 @@
 //!
 //! ```text
 //! cargo check -p sysyust_koopa_ir --features koopa
+//! cargo check-koopa                        # .cargo/config.toml 中的别名
+//! cargo check --workspace --features koopa # 对定义了同名 feature 的成员生效
 //! ```
 //!
 //! Koopa 0.0.11 只支持 `i32`，没有 `float`；因此它不能作为 SysY2022 的唯一 IR。

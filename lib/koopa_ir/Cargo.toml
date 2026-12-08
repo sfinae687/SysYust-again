@@ -12,3 +12,7 @@ koopa = ["dep:koopa"]
 
 [dependencies]
 koopa = { workspace = true, optional = true }
+
+# docs.rs 默认不启用可选依赖；显式在 metadata 中打开，保证文档里能看到 re-export。
+[package.metadata.docs.rs]
+features = ["koopa"]
