@@ -1,0 +1,26 @@
+[package]
+name = "sysyust_koopa_ir"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.81.0"
+description = "Optional Koopa IR adapter for SysYust (not the primary IR)"
+license = "GPL-3.0"
+
+[features]
+default = []
+# 适配层会解析/输出 Koopa 文本，因此打开 koopa 的 `no-front-logger`：
+# 解析错误以字符串返回，而不是由 koopa 直接打印到 stderr。详见 docs/koopa-ir.md。
+koopa = ["dep:koopa", "koopa/no-front-logger"]
+
+[dependencies]
+koopa = { workspace = true, optional = true }
+
+# docs.rs 默认不启用可选依赖；显式在 metadata 中打开，保证文档里能看到 re-export。
+[package.metadata.docs.rs]
+features = ["koopa"]
+
+# 集成测试只在启用 koopa feature 时编译/运行；默认 workspace 不碰 koopa。
+[[test]]
+name = "koopa_text"
+path = "tests/koopa_text.rs"
+required-features = ["koopa"]

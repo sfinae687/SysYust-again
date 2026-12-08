@@ -9,11 +9,27 @@ members= [
     "lib/util",
     "lib/ast",
     "lib/ir",
+    "lib/koopa_ir",
     "lib/ir_emitter",
     "lib/interpreter",
     "lib/codegen",
     "lib/parser",
 ]
+# 显式使用 resolver 2：可选依赖的 feature 不应被无关 workspace 成员隐式打开。
+resolver = "2"
+
+# 外部依赖集中声明；`koopa` 仍然只是 `sysyust_koopa_ir` 的可选实验依赖。
+[workspace.dependencies]
+koopa = "=0.0.11"
+
+[features]
+default = []
+# 根 package 的便捷聚合开关。启用后会构建 Koopa 适配层及其外部依赖；
+# 默认的编译/测试不受影响。
+koopa = ["dep:sysyust_koopa_ir", "sysyust_koopa_ir/koopa"]
 
 [dependencies]
 clap = { version = "4.5.30", features = ["derive"] }
+sysyust_ast = { path = "lib/ast" }
+sysyust_parser = { path = "lib/parser" }
+sysyust_koopa_ir = { path = "lib/koopa_ir", optional = true }
